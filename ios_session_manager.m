@@ -482,6 +482,8 @@ void ios_session_init_params(sessionParameters* sp) {
 
     // Initialize directories
     NSString* currentPath = [fileManager currentDirectoryPath];
+    // nil when getcwd fails: the shared process cwd was deleted or lost sandbox access.
+    if (currentPath == nil) currentPath = NSHomeDirectory();
     strncpy(sp->currentDir, [currentPath UTF8String], MAXPATHLEN - 1);
     sp->currentDir[MAXPATHLEN - 1] = '\0';
     strncpy(sp->previousDirectory, sp->currentDir, MAXPATHLEN);
