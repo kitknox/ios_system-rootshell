@@ -18,28 +18,28 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "ios_system",
-            url: "https://github.com/kitknox/ios_system-rootshell/releases/download/v0.1.2/ios_system.xcframework.zip",
-            checksum: "2e31c397754d50cdaaa96040c98ce054eee7cbf4c4621a49baeb530631b308e2"
+            url: "https://github.com/kitknox/ios_system-rootshell/releases/download/v0.1.3/ios_system.xcframework.zip",
+            checksum: "6f3c45a69a5a876d91cf1d046a02623e553ea59bb633351df41e6860d933a1c3"
         ),
         .binaryTarget(
             name: "awk",
-            url: "https://github.com/kitknox/ios_system-rootshell/releases/download/v0.1.2/awk.xcframework.zip",
-            checksum: "132bb22156ba06d302b260ce9579fac6ae9283524290a3b2a17fab4a345e7a7f"
+            url: "https://github.com/kitknox/ios_system-rootshell/releases/download/v0.1.3/awk.xcframework.zip",
+            checksum: "8cb7d7441b63cc781876337ab475ac4877c3534483a28d8d30683146269831e8"
         ),
         .binaryTarget(
             name: "files",
-            url: "https://github.com/kitknox/ios_system-rootshell/releases/download/v0.1.2/files.xcframework.zip",
-            checksum: "c4dbc0d1a16f72eac9f3aa30fd2ae287129e71d715a8ea356705f064759acf59"
+            url: "https://github.com/kitknox/ios_system-rootshell/releases/download/v0.1.3/files.xcframework.zip",
+            checksum: "784441a70d73bf6b0891c34bff8b13b8942d5639855a9ae9ffc3b5cd9abd5264"
         ),
         .binaryTarget(
             name: "shell",
-            url: "https://github.com/kitknox/ios_system-rootshell/releases/download/v0.1.2/shell.xcframework.zip",
-            checksum: "a5356a834d670984cc12c1870314a2df5e7e57e7d28b8c5fb30632bbc9d78f84"
+            url: "https://github.com/kitknox/ios_system-rootshell/releases/download/v0.1.3/shell.xcframework.zip",
+            checksum: "2660f5340b8809e32ef4258fcb1aa66afec5d4678cc8b5dbd39c994e32643de9"
         ),
         .binaryTarget(
             name: "text",
-            url: "https://github.com/kitknox/ios_system-rootshell/releases/download/v0.1.2/text.xcframework.zip",
-            checksum: "c3ac2058b62fb0236d313569edc55de1933eddb2d6df4c53252cb59500f98f82"
+            url: "https://github.com/kitknox/ios_system-rootshell/releases/download/v0.1.3/text.xcframework.zip",
+            checksum: "12efca1adf42d537094a2316920e098a3ade4928ce2bd0d25abe5495f3996151"
         ),
     ]
 )

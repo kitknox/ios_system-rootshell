@@ -1471,7 +1471,9 @@ int ios_executable(const char* inputCmd) {
     // returns 1 if this is one of the commands we define in ios_system, 0 otherwise
     if (commandList == nil) initializeCommandList();
     // Take basename in case someone put a path before:
-    NSArray* valuesFromDict = [commandList objectForKey: [NSString stringWithCString:basename(inputCmd) encoding:NSUTF8StringEncoding]];
+    char commandName[MAXPATHLEN];
+    if (basename_r(inputCmd, commandName) == NULL) return 0;
+    NSArray* valuesFromDict = [commandList objectForKey: [NSString stringWithCString:commandName encoding:NSUTF8StringEncoding]];
     // we could dlopen() here, but that would defeat the purpose
     if (valuesFromDict == nil) return 0;
     else return 1;
@@ -3564,7 +3566,7 @@ int ios_system(const char* inputCmd) {
             // strcpy(currentSession->commandName, argv[0]);
             // store into heap:
             if ((currentSession->numCommand <= 0) && (strlen(currentSession->commandName[0]) == 0)) {
-                strcpy(currentSession->commandName[0], argv[0]);
+                strlcpy(currentSession->commandName[0], argv[0], NAME_MAX);
                 currentSession->numCommand = 1;
             } else {
                 if (currentSession->numCommand >= currentSession->numCommandsAllocated) {
@@ -3575,7 +3577,7 @@ int ios_system(const char* inputCmd) {
                         currentSession->commandName[i] = malloc(sizeof(char) * NAME_MAX);
                     }
                 }
-                strcpy(currentSession->commandName[currentSession->numCommand], argv[0]);
+                strlcpy(currentSession->commandName[currentSession->numCommand], argv[0], NAME_MAX);
                 currentSession->numCommand += 1;
             }
             BOOL isDir = false;
@@ -3783,9 +3785,15 @@ int ios_system(const char* inputCmd) {
             if (!cmdIsReal || (cmdIsAPath && !cmdIsAFile)) {
                 // argv[0] is a file that doesn't exist, or has size 0. Probably one of our commands.
                 // Replace with its name:
-                char* newName = basename(argv[0]);
-                argv[0] = realloc(argv[0], strlen(newName) + 1);
-                strcpy(argv[0], newName);
+                char newName[MAXPATHLEN];
+                // Keep the original command if the path is too long.
+                if (basename_r(argv[0], newName) != NULL) {
+                    char* resized = realloc(argv[0], strlen(newName) + 1);
+                    if (resized != NULL) {
+                        argv[0] = resized;
+                        strcpy(argv[0], newName);
+                    }
+                }
             }
         }
         NSLog(@"After command parsing, stdout %x stderr %x \n", params->stdout,  params->stderr);
