@@ -88,6 +88,8 @@ static void* pipeline_stage_thread(void* arg) {
 
     int result = ios_system(stage->command);
 
+    ios_releaseCurrentSession();
+
     joinMainThread = savedJoinMainThread;
 
     // Clear child streams after command completes (ios_system may have already done this)

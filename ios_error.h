@@ -23,6 +23,21 @@ extern "C" {
 #include <sys/signal.h>
 #include <poll.h>
 
+// Bundled commands share the ios_system getopt implementation. Resolve its
+// parser state through per-thread accessors after the SDK declarations above.
+int *ios_optind_ptr(void);
+int *ios_opterr_ptr(void);
+int *ios_optopt_ptr(void);
+int *ios_optreset_ptr(void);
+char **ios_optarg_ptr(void);
+#ifndef IOS_GETOPT_NO_REMAP
+#define optind (*ios_optind_ptr())
+#define opterr (*ios_opterr_ptr())
+#define optopt (*ios_optopt_ptr())
+#define optreset (*ios_optreset_ptr())
+#define optarg (*ios_optarg_ptr())
+#endif
+
 /* #define errx compileError
 #define err compileError
 #define warn compileError

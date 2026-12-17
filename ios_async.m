@@ -104,6 +104,12 @@ static void* command_thread_func(void* arg) {
     // Execute the command
     int result = ios_system(cmd->command);
 
+    if (cmd->owns_session) {
+        ios_closeSession(cmd->session);
+    } else {
+        ios_releaseCurrentSession();
+    }
+
     pthread_mutex_lock(&cmd->mutex);
 
     // Store exit code
@@ -127,10 +133,6 @@ static void* command_thread_func(void* arg) {
 
     // Invoke callback if set
     invoke_callback_if_set(cmd, result);
-
-    if (cmd->owns_session && cmd->session != NULL) {
-        ios_closeSession(cmd->session);
-    }
 
     // Release the reference we took at the start of this function.
     // This ensures cmd stays valid until we're completely done.

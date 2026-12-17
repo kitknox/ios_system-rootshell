@@ -47,16 +47,26 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#define IOS_GETOPT_NO_REMAP
 #include "ios_error.h"
 
 __thread int    __db_getopt_reset;    /* global reset for VxWorks. */
 
-// Not __thread unless I rename them. 
-int    opterr = 1,        /* if error message should be printed */
-optind = 1,        /* index into parent argv vector */
-optopt,            /* character checked for validity */
-optreset;        /* reset getopt */
-char    *optarg;        /* argument associated with option */
+// Every bundled command resolves parser state through these accessors.
+// Deliberately omit the old process-wide symbols so a mismatched framework
+// fails to load instead of silently reading stale getopt results.
+static __thread int tls_opterr = 1, tls_optind = 1, tls_optopt, tls_optreset;
+static __thread char *tls_optarg;
+int *ios_opterr_ptr(void) { return &tls_opterr; }
+int *ios_optind_ptr(void) { return &tls_optind; }
+int *ios_optopt_ptr(void) { return &tls_optopt; }
+int *ios_optreset_ptr(void) { return &tls_optreset; }
+char **ios_optarg_ptr(void) { return &tls_optarg; }
+#define optind (*ios_optind_ptr())
+#define opterr (*ios_opterr_ptr())
+#define optopt (*ios_optopt_ptr())
+#define optreset (*ios_optreset_ptr())
+#define optarg (*ios_optarg_ptr())
 
 #undef    BADCH
 #define    BADCH    (int)'?'
@@ -79,8 +89,8 @@ int nargc;
 char * const *nargv;
 const char *ostr;
 {
-    static char *progname;
-    static char *place = EMSG;        /* option letter processing */
+    static __thread char *progname;
+    static __thread char *place = EMSG;        /* option letter processing */
     char *oli;                /* option letter list index */
     
     /*

@@ -32,6 +32,7 @@
 #include <libgen.h> // for basename()
 #include <dlfcn.h>  // for dlopen()/dlsym()/dlclose()
 #include <glob.h>   // for wildcard expansion
+#include "ios_getopt_state.h"
 // Sideloading: when you compile yourself, as opposed to uploading on the app store
 // If true, all commands are enabled + debug messages if dylib not found.
 // If false, you get a smaller set, but compliance with AppStore rules.
@@ -655,7 +656,6 @@ static void* run_function(void* parameters) {
     }
     // NSLog(@"Starting command: %s thread_id %x", p->argv[0], pthread_self());
     // re-initialize for getopt:
-    // TODO: move to __thread variable for optind too
     optind = 1;
     opterr = 1;
     optreset = 1;
@@ -2413,6 +2413,15 @@ void ios_closeSession(const void* sessionId) {
     ios_session_delete(sessionId);
 }
 
+void ios_releaseCurrentSession(void) {
+    if (currentSessionRef != NULL) {
+        ios_session_release(currentSessionRef);
+        currentSessionRef = NULL;
+    }
+    currentSession = NULL;
+    thread_context = NULL;
+}
+
 int ios_isatty(int fd) {
     if (currentSession == NULL) return 0;
     // 2 possibilities: 0, 1, 2 (classical) or fileno(thread_stdout)
@@ -3653,10 +3662,10 @@ int ios_system(const char* inputCmd) {
                     if (([locationName hasSuffix:@".bc"]) || ([locationName hasSuffix:@".ll"])) {
                         // CLANG bitcode. insert lli in front of argument list:
                         argc += 1;
-                        argv = (char **)realloc(argv, sizeof(char*) * argc);
+                        argv = (char **)realloc(argv, sizeof(char*) * (argc + 1));
                         // Move everything one step up
                         for (int i = argc; i >= 1; i--) { argv[i] = argv[i-1]; }
-                        argv[1] = realloc(argv[1], locationName.length + 1);
+                        argv[1] = realloc(argv[1], strlen(locationName.UTF8String) + 1);
                         strcpy(argv[1], locationName.UTF8String);
                         argv[0] = strdup("lli"); // this argument is new
                         break;
@@ -3666,7 +3675,7 @@ int ios_system(const char* inputCmd) {
                         argv = (char **)realloc(argv, sizeof(char*) * (argc + 1));
                         // Move everything one step up
                         for (int i = argc-1; i >= 1; i--) { argv[i] = argv[i-1]; }
-                        argv[1] = realloc(argv[1], locationName.length + 1);
+                        argv[1] = realloc(argv[1], strlen(locationName.UTF8String) + 1);
                         strcpy(argv[1], locationName.UTF8String);
                         argv[0] = strdup("wasm"); // this argument is new
                         break;
@@ -3677,7 +3686,7 @@ int ios_system(const char* inputCmd) {
                         argv = (char **)realloc(argv, sizeof(char*) * (argc + 1));
                         // Move everything one step up
                         for (int i = argc-1; i >= 1; i--) { argv[i] = argv[i-1]; }
-                        argv[1] = realloc(argv[1], locationName.length + 1);
+                        argv[1] = realloc(argv[1], strlen(locationName.UTF8String) + 1);
                         strcpy(argv[1], locationName.UTF8String);
                         argv[0] = strdup("wasm3"); // this argument is new
                         break;
@@ -3744,7 +3753,7 @@ int ios_system(const char* inputCmd) {
                                     for (int i = argc; i >= numComponents; i--) { argv[i] = argv[i-numComponents]; }
                                     // Change the location of the file (from "command" to "/actual/full/path/command"):
                                     // This pointer existed before
-                                    argv[numComponents] = realloc(argv[numComponents], locationName.length + 1);
+                                    argv[numComponents] = realloc(argv[numComponents], strlen(locationName.UTF8String) + 1);
                                     strcpy(argv[numComponents], locationName.UTF8String);
                                     // Copy all arguments without change (except the first):
                                     for (int i = 0; i < numComponents; i++) {
@@ -3768,7 +3777,7 @@ int ios_system(const char* inputCmd) {
                                     for (int i = argc; i >= 1; i--) { argv[i] = argv[i-1]; }
                                     // Change the location of the file (from "command" to "/actual/full/path/command"):
                                     // This pointer existed before
-                                    argv[1] = realloc(argv[1], locationName.length + 1);
+                                    argv[1] = realloc(argv[1], strlen(locationName.UTF8String) + 1);
                                     strcpy(argv[1], locationName.UTF8String);
                                     // Copy all arguments without change (except the first):
                                     argv[0] = strdup("wasm"); // creates new pointer
@@ -4151,7 +4160,6 @@ int ios_system(const char* inputCmd) {
                     free(params);
                     return currentSession->global_errno;
                 }
-                params->thread_id = cmd_thread;
 
                 // Wait for this process to finish if joinMainThread is set:
                 if (joinMainThread) {
@@ -4197,7 +4205,6 @@ int ios_system(const char* inputCmd) {
                     free(params);
                     return currentSession->global_errno;
                 }
-                params->thread_id = cmd_thread;
 
                 // Wait for completion if joinMainThread is set (needed for pipeline stages)
                 if (joinMainThread) {
