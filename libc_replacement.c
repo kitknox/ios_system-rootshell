@@ -661,18 +661,13 @@ static pthread_t thread_ids[IOS_MAX_THREADS];
 static int numVariablesSet[IOS_MAX_THREADS];
 static char** environment[IOS_MAX_THREADS];
 static char** copyEnvironment[IOS_MAX_THREADS];
-static char previousDirectory[IOS_MAX_THREADS][MAXPATHLEN];
+
 static int previousPid[IOS_MAX_THREADS];
 
 static int pid_overflow = 0;
 static __thread pid_t current_pid = 0;
 // We need to lock current_pid during operations
 pthread_mutex_t pid_mtx = PTHREAD_MUTEX_INITIALIZER;
-// Separate mutex for the chdir override. Decoupling chdir from pid_mtx
-// prevents Rust's std::env::set_current_dir (and any other libc::chdir caller
-// — vim, helix, etc.) from being held hostage by the ios_fork/ios_storeThreadId
-// contract or by spurious-unlock corruption of pid_mtx.
-pthread_mutex_t chdir_mtx = PTHREAD_MUTEX_INITIALIZER;
 _Atomic(int) cleanup_counter = 0;
 static pid_t last_allocated_pid = 0;
 
@@ -692,10 +687,9 @@ inline pthread_t ios_getThreadId(pid_t pid) {
     return thread_ids[pid];
 }
 
-void newPreviousDirectory(void) {
-    // Called when a command calls "cd". Actually changes the directory for that command.
-    getwd(previousDirectory[current_pid]);
-}
+// Kept for binary compatibility. Directory state belongs to the session,
+// never to a PID slot allocated before a command has acquired the cwd.
+void newPreviousDirectory(void) {}
 
 // We do not recycle process ids too quickly to avoid collisions.
 //
@@ -726,11 +720,6 @@ static inline const pid_t ios_nextAvailablePid(void) {
     pthread_mutex_lock(&pid_mtx);
     char** currentEnvironment = environmentVariables(current_pid);
     int previousPidId = current_pid;
-    // chdir() / ios_fchdir() now serialize the process cwd through chdir_mtx
-    // (not pid_mtx), so getwd() must be done under chdir_mtx to avoid racing
-    // a concurrent user/library chdir — otherwise the child could save a
-    // torn previousDirectory and the eventual cleanup would restore the
-    // process to the wrong directory. Lock order: pid_mtx > chdir_mtx.
     if (!pid_overflow && (last_allocated_pid < IOS_MAX_THREADS - 1)
         && (thread_ids[last_allocated_pid+1] == 0)) {
         current_pid = last_allocated_pid + 1;
@@ -739,9 +728,6 @@ static inline const pid_t ios_nextAvailablePid(void) {
         numVariablesSet[current_pid] = 0;
         environment[current_pid] = NULL;
         storeEnvironment(currentEnvironment); // duplicate the environment variables
-        pthread_mutex_lock(&chdir_mtx);
-        getwd(previousDirectory[current_pid]); // store current working directory
-        pthread_mutex_unlock(&chdir_mtx);
         previousPid[current_pid] = previousPidId;
         pthread_mutex_unlock(&pid_mtx);
         return current_pid;
@@ -762,9 +748,6 @@ static inline const pid_t ios_nextAvailablePid(void) {
             numVariablesSet[current_pid] = 0;
             environment[current_pid] = NULL;
             storeEnvironment(currentEnvironment); // duplicate the environment variables
-            pthread_mutex_lock(&chdir_mtx);
-            getwd(previousDirectory[current_pid]); // store current working directory
-            pthread_mutex_unlock(&chdir_mtx);
             previousPid[current_pid] = previousPidId;
             pthread_mutex_unlock(&pid_mtx);
             return current_pid;
@@ -785,17 +768,13 @@ inline void ios_storeThreadId(pthread_t thread) {
     //
     // 1. run_function passes its own pthread_self() at the START of an
     //    asynchronous command. We record the thread id; ios_releaseThread()
-    //    will do the full bookkeeping (restore current_pid, clear the slot,
-    //    chdir back) when the command finishes.
+    //    restore current_pid and clear the slot when the command finishes.
     //
     // 2. The synchronous-release sites pass 0 — ios_system early returns and
     //    the wrappers in ios_shell_parser.m / ios_pipeline.m that consume the
     //    outer fork's slot synchronously without a run_function dispatch.
     //    We mirror ios_releaseThread here: restore current_pid to the parent
-    //    and clear the slot. (We deliberately don't call chdir_nolock — that
-    //    path needs chdir_mtx serialization, which cleanup_function provides
-    //    but the synchronous-release sites don't. Those sites haven't changed
-    //    cwd themselves, so leaving cwd alone is correct.)
+    //    and clear the slot.
     //
     // We take pid_mtx briefly here, same-thread lock+unlock — no cross-thread
     // unlock UB like the original "lock-acquired-by-parent, unlocked-by-worker"
@@ -1039,30 +1018,13 @@ char** environmentVariables(pid_t pid) {
     }
 }
 
-extern int chdir_nolock(const char* path); // defined in ios_system.m
 void ios_releaseThread(pthread_t thread) {
-    if (thread == NULL) {
-        return;
-    }
-    // Lock order: pid_mtx > chdir_mtx. pid_mtx serializes the scan and
-    // mutation of thread_ids[]/previousPid[] (also touched by
-    // ios_nextAvailablePid and ios_storeThreadId). chdir_mtx serializes
-    // the cwd restore against any concurrent chdir()/ios_fchdir() call —
-    // the process cwd is global, so an unsynchronized chdir_nolock would
-    // race a user/library chdir and leave the wrong actual cwd or a stale
-    // currentSession->currentDir. cleanup_function (the typical caller)
-    // already drains both locks before invoking us, but taking them here is
-    // self-protective and lets this function be safely called from any
-    // context.
-    // TODO: this is inefficient. Replace with NSMutableArray?
+    if (thread == NULL) return;
     pthread_mutex_lock(&pid_mtx);
     for (int p = 0; p < IOS_MAX_THREADS; p++) {
         if (thread_ids[p] == thread) {
             current_pid = previousPid[p];
             thread_ids[p] = NULL;
-            pthread_mutex_lock(&chdir_mtx);
-            chdir_nolock(previousDirectory[p]);
-            pthread_mutex_unlock(&chdir_mtx);
             pthread_mutex_unlock(&pid_mtx);
             return;
         }
@@ -1071,33 +1033,12 @@ void ios_releaseThread(pthread_t thread) {
 }
 
 void ios_releaseBackgroundThread(pthread_t thread) {
-    // Same as ios_releaseThread, but do not reset the directory.
-    pthread_mutex_lock(&pid_mtx);
-    for (int p = 0; p < IOS_MAX_THREADS; p++) {
-        if (thread_ids[p] == thread) {
-            current_pid = previousPid[p];
-            thread_ids[p] = NULL;
-            pthread_mutex_unlock(&pid_mtx);
-            return;
-        }
-    }
-    pthread_mutex_unlock(&pid_mtx);
+    ios_releaseThread(thread);
 }
 
 void ios_releaseThreadId(pid_t pid) {
-    // Don't reset the environment; sometimes, commands try to change the environment while it is being erased.
-    // resetEnvironment(pid);
-    //
-    // This is the public entry point called from outside cleanup_function
-    // (wasm3, jsc, source.swift). Unlike ios_releaseThread we cannot rely on
-    // a wrapping cleanup_counter / chdir_mtx drain — concurrent user
-    // chdir()/ios_fchdir() would race the cwd restore. Take chdir_mtx
-    // explicitly. Lock order: pid_mtx > chdir_mtx (matches ios_releaseThread).
     pthread_mutex_lock(&pid_mtx);
     if (thread_ids[pid] != 0) {
-        pthread_mutex_lock(&chdir_mtx);
-        chdir_nolock(previousDirectory[pid]);
-        pthread_mutex_unlock(&chdir_mtx);
         current_pid = previousPid[pid];
         thread_ids[pid] = 0;
     }

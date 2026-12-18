@@ -4,6 +4,7 @@
  */
 
 #include "ios_pipeline.h"
+#include "ios_shell_words.h"
 #include "ios_system.h"
 #include "ios_thread_pool.h"
 #include <stdlib.h>
@@ -136,65 +137,33 @@ static void* pipeline_stage_thread(void* arg) {
     return NULL;
 }
 
-// Helper: Parse command into pipeline stages
-static int parse_pipeline(const char* command, char** stages, int max_stages, bool* share_stderr) {
-    int num_stages = 0;
+// Keep quotes in each stage for the subsequent ios_system call.
+static int parse_pipeline(const char *command, char **stages, int limit, bool *share_stderr) {
+    int count = 0;
     *share_stderr = false;
-
-    // Make a copy we can modify
-    char* cmd_copy = strdup(command);
-    char* ptr = cmd_copy;
-    char* stage_start = ptr;
-
-    // Simple pipeline parsing (doesn't handle quotes properly yet - TODO)
-    while (*ptr && num_stages < max_stages) {
-        if (*ptr == '|') {
-            // Check for &| or |&
-            if (ptr > cmd_copy && *(ptr-1) == '&') {
+    const char *start = command;
+    const char *p = command;
+    char quote = 0;
+    while (count < limit) {
+        const char *end = p;
+        if (*p) {
+            if (!ios_shell_step(&p, &quote, NULL)) continue;
+            if (*end == '&' && *p == '|') {
                 *share_stderr = true;
-                *(ptr-1) = '\0';
-            } else if (*(ptr+1) == '&') {
-                *share_stderr = true;
-                *(ptr+1) = ' ';  // Replace & with space
-            }
-
-            *ptr = '\0';  // Terminate current stage
-
-            // Trim spaces
-            while (*stage_start == ' ') stage_start++;
-            char* stage_end = ptr - 1;
-            while (stage_end > stage_start && *stage_end == ' ') {
-                *stage_end = '\0';
-                stage_end--;
-            }
-
-            if (strlen(stage_start) > 0) {
-                stages[num_stages++] = strdup(stage_start);
-            }
-
-            ptr++;
-            stage_start = ptr;
-        } else {
-            ptr++;
+                p++;
+            } else if (*end == '|') {
+                if (*p == '&') {
+                    *share_stderr = true;
+                    p++;
+                }
+            } else continue;
         }
+        while (start < end && *start == ' ') start++;
+        if (end > start) stages[count++] = strndup(start, end - start);
+        if (!*p) break;
+        start = p;
     }
-
-    // Last stage
-    if (*stage_start) {
-        while (*stage_start == ' ') stage_start++;
-        if (strlen(stage_start) > 0) {
-            // Remove trailing spaces
-            char* end = stage_start + strlen(stage_start) - 1;
-            while (end > stage_start && *end == ' ') {
-                *end = '\0';
-                end--;
-            }
-            stages[num_stages++] = strdup(stage_start);
-        }
-    }
-
-    free(cmd_copy);
-    return num_stages;
+    return count;
 }
 
 /**

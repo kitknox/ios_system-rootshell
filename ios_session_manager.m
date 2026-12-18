@@ -434,7 +434,7 @@ void ios_session_get_stats(int* total_sessions, int* total_refs) {
  * Initialize session parameters with default values
  */
 void ios_session_init_params(sessionParameters* sp) {
-    NSFileManager *fileManager = [[NSFileManager alloc] init];
+
     sp->isMainThread = true;
     sp->current_command_root_thread = 0;
     sp->lastThreadId = 0;
@@ -480,10 +480,13 @@ void ios_session_init_params(sessionParameters* sp) {
         }
     }
 
-    // Initialize directories
-    NSString* currentPath = [fileManager currentDirectoryPath];
-    // nil when getcwd fails: the shared process cwd was deleted or lost sandbox access.
-    if (currentPath == nil) currentPath = NSHomeDirectory();
+    // Capture the host directory before the first command starts. A session
+    // created later must never inherit another command's temporary cwd.
+    static NSString *currentPath;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        currentPath = NSFileManager.defaultManager.currentDirectoryPath ?: NSHomeDirectory();
+    });
     strncpy(sp->currentDir, [currentPath UTF8String], MAXPATHLEN - 1);
     sp->currentDir[MAXPATHLEN - 1] = '\0';
     strncpy(sp->previousDirectory, sp->currentDir, MAXPATHLEN);

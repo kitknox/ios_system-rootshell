@@ -14,6 +14,8 @@
 #include "ios_buffered_pipe.h"
 #include "ios_pipeline.h"
 #include "ios_shell_parser.h"
+#include "ios_shell_words.h"
+#include "ios_command_lookup.h"
 
 // ios_system(cmd): Executes the command in "cmd". The goal is to be a drop-in replacement for system(), as much as possible.
 // We assume cmd is the command. If vim has prepared '/bin/sh -c "(command -arguments) < inputfile > outputfile",
@@ -261,7 +263,9 @@ NSString *ios_getLogicalPWD(const void* sessionId) {
     }
 
     sessionParameters* session = ios_session_get_params(ref);
+    ios_session_read_lock(session);
     NSString* result = @(session->currentDir);
+    ios_session_read_unlock(session);
 
     // Release reference
     ios_session_release(ref);
@@ -381,7 +385,81 @@ typedef struct _functionParameters {
 } functionParameters;
 
 extern pthread_mutex_t pid_mtx;
-extern pthread_mutex_t chdir_mtx;
+// Native tools resolve relative paths against one process-wide cwd. Hold
+// ownership from before parsing (globs, redirects) through worker cleanup.
+// Stages in the same session must be able to run together to drain pipes.
+// Never wait for another session while holding ios_system_mutex or pid_mtx.
+static pthread_mutex_t cwdMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cwdAvailable = PTHREAD_COND_INITIALIZER;
+static sessionParameters *cwdOwner;
+static unsigned cwdUsers;
+static int savedCwd = -1;
+static NSString *savedCwdPath;
+static __thread bool is_command_thread;
+extern bool ios_async_should_stop(void);
+
+static int acquireCwd(void) {
+    pthread_mutex_lock(&cwdMutex);
+    while (cwdOwner && cwdOwner != currentSession) {
+        if (is_command_thread || ios_async_should_stop()) {
+            pthread_mutex_unlock(&cwdMutex);
+            return is_command_thread ? EBUSY : ECANCELED;
+        }
+        // An async kill can arrive before this command has a worker.
+        const struct timespec interval = {0, 50000000};
+        pthread_cond_timedwait_relative_np(&cwdAvailable, &cwdMutex, &interval);
+    }
+    if (ios_async_should_stop()) {
+        pthread_mutex_unlock(&cwdMutex);
+        return ECANCELED;
+    }
+    if (!cwdOwner) {
+        ios_session_read_lock(currentSession);
+        NSString *directory = @(currentSession->currentDir);
+        ios_session_read_unlock(currentSession);
+        savedCwd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        // A sandbox may allow getcwd but deny opening the launch directory.
+        if (savedCwd < 0) savedCwdPath = NSFileManager.defaultManager.currentDirectoryPath;
+        if ((savedCwd < 0 && !savedCwdPath) ||
+            ![NSFileManager.defaultManager changeCurrentDirectoryPath:directory]) {
+            int error = errno ?: EACCES;
+            if (savedCwd >= 0) close(savedCwd);
+            savedCwd = -1;
+            pthread_mutex_unlock(&cwdMutex);
+            return error;
+        }
+        cwdOwner = currentSession;
+    }
+    cwdUsers++;
+    pthread_mutex_unlock(&cwdMutex);
+    return 0;
+}
+
+// Reserve the worker's reference before pthread_create. A detached worker
+// can outlive the dispatching thread, including when joinMainThread is false.
+static void retainWorkerCwd(void) {
+    pthread_mutex_lock(&cwdMutex);
+    cwdUsers++;
+    pthread_mutex_unlock(&cwdMutex);
+}
+
+static void releaseCwd(void *unused) {
+    pthread_mutex_lock(&cwdMutex);
+    if (--cwdUsers == 0) {
+        if (savedCwd >= 0) {
+            if (fchdir(savedCwd) != 0) NSLog(@"Failed restoring host cwd: %s", strerror(errno));
+            close(savedCwd);
+            savedCwd = -1;
+        } else {
+            [NSFileManager.defaultManager changeCurrentDirectoryPath:savedCwdPath];
+            savedCwdPath = nil;
+        }
+        cwdOwner = NULL;
+        pthread_cond_broadcast(&cwdAvailable);
+    }
+    pthread_mutex_unlock(&cwdMutex);
+}
+
 extern _Atomic(int) cleanup_counter;
 extern void ios_releaseBackgroundThread(pthread_t thread);
 extern void ios_setCurrentPid(pid_t pid);
@@ -512,25 +590,7 @@ static void cleanup_function(void* parameters) {
     // Some programs stop waiting as soon as stdout/stderr close (which makes sense)
     // This fclose does close the fileno, but I find it re-opened later.
     cleanup_counter++;
-    // Two-stage drain: cleanup_counter > 0 blocks NEW ios_fork() and chdir/
-    // ios_fchdir from starting (they spin on cleanup_counter at their tops),
-    // and the trylocks below wait for any caller already past that guard to
-    // release its mutex.
-    //
-    // - chdir_mtx: ios_releaseThread() will call chdir_nolock() to restore
-    //   the previous cwd. The process cwd is global, so racing with a user/
-    //   library chdir that's holding chdir_mtx would leave the wrong cwd
-    //   (and a stale currentSession->currentDir).
-    //
-    // - pid_mtx: ios_nextAvailablePid() mutates thread_ids[], previousPid[],
-    //   previousDirectory[], and environment[] for the new slot under
-    //   pid_mtx. ios_releaseThread() reads/mutates that same state for
-    //   the slot being released. Without this drain, an allocator already
-    //   past the cleanup_counter guard would race with the cleanup mutating
-    //   thread_ids/previousPid for an unrelated slot — torn writes / stale
-    //   reads of shared per-pid arrays.
-    while (pthread_mutex_trylock(&chdir_mtx) != 0) { }
-    pthread_mutex_unlock(&chdir_mtx);
+    // Drain any PID allocation already in progress.
     while (pthread_mutex_trylock(&pid_mtx) != 0) { }
     pthread_mutex_unlock(&pid_mtx);
     if (mustCloseStderr) {
@@ -573,7 +633,7 @@ static void cleanup_function(void* parameters) {
         NSLog(@"Closing stdin (mustCloseStdin): %d \n", fileno(p->stdin));
         int res = fclose(p->stdin);
     }
-    if ((p->dlHandle != RTLD_SELF) && (p->dlHandle != RTLD_MAIN_ONLY)
+    if (p->dlHandle && (p->dlHandle != RTLD_SELF) && (p->dlHandle != RTLD_MAIN_ONLY)
         && (p->dlHandle != RTLD_DEFAULT) && (p->dlHandle != RTLD_NEXT))
         dlclose(p->dlHandle);
 
@@ -606,11 +666,12 @@ static void cleanup_function(void* parameters) {
 
     cleanup_counter--;
     NSLog(@"returning from cleanup_function, session: %p\n", currentSession->context);
+    releaseCwd(NULL);
 }
 
 // Avoir calling crash_handler several times:
 static __thread bool crash_handler_called = false;
-static __thread bool is_command_thread = false;
+
 void crash_handler(int sig) {
     if (sig == SIGPIPE && !is_command_thread) return;
     if (!is_command_thread) {
@@ -704,10 +765,6 @@ static NSString* miniRoot = nil; // limit operations to below a certain director
 static NSArray<NSString*> *allowedPaths = nil;
 static NSDictionary *commandList = nil;
 NSArray *backgroundCommandList = nil;
-// do recompute directoriesInPath only if $PATH has changed
-static NSString* fullCommandPath = @"";
-static NSArray *directoriesInPath;
-
 // Mutex to protect global state during parallel pipeline execution
 static pthread_mutex_t ios_system_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -722,10 +779,7 @@ void initializeEnvironment(void) {
     // Add content of old PATH to this. PATH *is* defined in iOS, surprising as it may be.
     // I'm not going to erase it, so we just add ourselves.
     // Sometimes, we go through main several times, so make sure we only append to PATH once
-    NSString* checkingPath = [NSString stringWithCString:getenv("PATH") encoding:NSUTF8StringEncoding];
-    if (! [fullCommandPath isEqualToString:checkingPath]) {
-        fullCommandPath = checkingPath;
-    }
+    NSString *fullCommandPath = [NSString stringWithUTF8String:getenv("PATH") ?: ""];
     if (![fullCommandPath containsString:@"Documents/bin"]) {
         NSString *binPath = [docsPath stringByAppendingPathComponent:@"bin"];
         fullCommandPath = [[binPath stringByAppendingString:@":"] stringByAppendingString:fullCommandPath];
@@ -784,7 +838,6 @@ void initializeEnvironment(void) {
         binPath = [mainBundlePath stringByAppendingPathComponent:@"bin"];
         fullCommandPath = [[binPath stringByAppendingString:@":"] stringByAppendingString:fullCommandPath];
     }
-    directoriesInPath = [fullCommandPath componentsSeparatedByString:@":"];
     setenv("PATH", fullCommandPath.UTF8String, 1); // 1 = override existing value
     // Store the maximum number of file descriptors allowed:
     getrlimit(RLIMIT_NOFILE, &limitFilesOpen);
@@ -796,7 +849,7 @@ void initializeEnvironment(void) {
 }
 
 NSString * pathJoin(NSString * segmentA, NSString * segmentB);
-static char* unquoteArgument(char* argument);
+
 
 static char* parseArgument(char* argument, char* command) {
     // expand all environment variables, convert "~" to $HOME (only if localFile)
@@ -931,7 +984,9 @@ static char* parseArgument(char* argument, char* command) {
     return returnValue;
 }
 
-static const char* ios_expandFilename(const char *filename) {
+static const char* ios_expandFilename(char *filename) {
+    // Quoted/escaped filenames from the caller have already been expanded.
+    if (strpbrk(filename, "'\"\\")) return unquoteArgument(filename);
     // expand a filename for opening if it begins with "~" or contains an environment variable
     if (strlen(filename) == 0) return filename;
     NSString* nameString = [NSString stringWithUTF8String:filename];
@@ -1046,21 +1101,15 @@ int ios_setMiniRoot(NSString* mRoot) {
       return 0;
     }
 
-    // fileManager has different ways of expressing the same directory.
-    // We need to actually change to the directory to get its "real name".
-    NSString* currentDir = [fileManager currentDirectoryPath];
-
-    if (![fileManager changeCurrentDirectoryPath:mRoot]) {
-      return 0;
-    }
-    // also don't set the miniRoot if we can't go in there
-    // get the real name for miniRoot:
-    miniRoot = [fileManager currentDirectoryPath];
-    // Back to where we we before:
-    [fileManager changeCurrentDirectoryPath:currentDir];
-    if (currentSession != nil) {
-        strcpy(currentSession->currentDir, [miniRoot UTF8String]);
-        strcpy(currentSession->previousDirectory, [miniRoot UTF8String]);
+    // Resolve symlinks without ever changing a running command's cwd.
+    char resolved[PATH_MAX];
+    if (!realpath(mRoot.fileSystemRepresentation, resolved)) return 0;
+    miniRoot = @(resolved);
+    if (currentSession) {
+        ios_session_write_lock(currentSession);
+        strlcpy(currentSession->currentDir, resolved, MAXPATHLEN);
+        strlcpy(currentSession->previousDirectory, resolved, MAXPATHLEN);
+        ios_session_write_unlock(currentSession);
     }
     return 1; // mission accomplished
 }
@@ -1070,7 +1119,8 @@ static const void* default_session_id = (const void*)"default_session";
 
 // Called when
 int ios_setMiniRootURL(NSURL* mRoot) {
-    NSFileManager *fileManager = [[NSFileManager alloc] init];
+    if (!mRoot.isFileURL || !mRoot.path.isAbsolutePath ||
+        strlen(mRoot.path.UTF8String) >= MAXPATHLEN) return 0;
 
     // Ensure we have a session (create default if needed)
     if (currentSession == NULL) {
@@ -1088,7 +1138,6 @@ int ios_setMiniRootURL(NSURL* mRoot) {
     strcpy(currentSession->currentDir, [[mRoot path] UTF8String]);
     ios_session_write_unlock(currentSession);
 
-    [fileManager changeCurrentDirectoryPath:[mRoot path]];
     return 1; // mission accomplished
 }
 
@@ -1102,19 +1151,20 @@ BOOL __allowed_cd_to_path(NSString *path) {
     if (miniRoot == nil) {
         return YES;
     }
-    if ([path hasPrefix:miniRoot]) {
+    if ([path isEqualToString:miniRoot] || [path hasPrefix:[miniRoot stringByAppendingString:@"/"]]) {
         return YES;
     }
     if (currentSession != NULL && strlen(currentSession->localMiniRoot) != 0) {
         NSString *localMiniRootPath = [NSString stringWithCString:currentSession->localMiniRoot encoding:NSUTF8StringEncoding];
         // NSLog(@"__allowed_cd_to_path: localMiniRoot: %s\n", localMiniRootPath);
-        if (localMiniRootPath && [path hasPrefix:localMiniRootPath]) {
+        if (localMiniRootPath.length && ([path isEqualToString:localMiniRootPath] ||
+                                         [path hasPrefix:[localMiniRootPath stringByAppendingString:@"/"]])) {
             return YES;
         }
     }
     
     for (NSString *dir in allowedPaths) {
-        if ([path hasPrefix:dir]) {
+        if ([path isEqualToString:dir] || [path hasPrefix:[dir stringByAppendingString:@"/"]]) {
             return YES;
         }
     }
@@ -1123,253 +1173,52 @@ BOOL __allowed_cd_to_path(NSString *path) {
     return NO;
 }
 
-void __cd_to_dir(NSString *newDir, NSFileManager *fileManager) {
-  BOOL isDir;
-  // Check for permission and existence:
-  if (![fileManager fileExistsAtPath:newDir isDirectory:&isDir]) {
-    fprintf(thread_stderr, "cd: %s: no such file or directory\n", [newDir UTF8String]);
-    return;
-  }
-  if (!isDir) {
-    fprintf(thread_stderr, "cd: %s: not a directory\n", [newDir UTF8String]);
-    return;
-  }
-
-  if (![fileManager isReadableFileAtPath:newDir] ||
-      ![fileManager changeCurrentDirectoryPath:newDir]) {
-    fprintf(thread_stderr, "cd: %s: permission denied\n", [newDir UTF8String]);
-    return;
-  }
-
-  // We managed to change the directory.
-  // Was that allowed?
-  // Allowed "cd" = below miniRoot *or* below localMiniRoot
-  NSString* resultDir = [fileManager currentDirectoryPath];
-
-  if (__allowed_cd_to_path(resultDir)) {
-    if (currentSession != NULL) {
-      strcpy(currentSession->previousDirectory, currentSession->currentDir);
-      strcpy(currentSession->currentDir, [newDir UTF8String]);
+// A host-side cd only selects the directory for future commands. Changes
+// from inside a native command must also take effect for its relative I/O.
+static int changeSessionDirectory(NSString *path, bool physical) {
+    if (!currentSession || !path.length) { errno = ENOENT; return -1; }
+    if (!path.isAbsolutePath) {
+        ios_session_read_lock(currentSession);
+        path = [@(currentSession->currentDir) stringByAppendingPathComponent:path];
+        ios_session_read_unlock(currentSession);
     }
-    return;
-  }
-
-  fprintf(thread_stderr, "cd: %s: permission denied\n", [newDir UTF8String]);
-  if (currentSession == NULL) {
-    return;
-  }
-  // If the user tried to go above the miniRoot, set it to miniRoot
-  if ([miniRoot hasPrefix:resultDir]) {
-    [fileManager changeCurrentDirectoryPath:miniRoot];
-    strcpy(currentSession->currentDir, [miniRoot UTF8String]);
-    strcpy(currentSession->previousDirectory, currentSession->currentDir);
-  } else {
-    // go back to where we were before:
-    [fileManager changeCurrentDirectoryPath:[NSString stringWithCString:currentSession->currentDir encoding:NSUTF8StringEncoding]];
-  }
+    char resolved[PATH_MAX];
+    if (!realpath(path.fileSystemRepresentation, resolved)) return -1;
+    struct stat info;
+    if (stat(resolved, &info) != 0) return -1;
+    if (!S_ISDIR(info.st_mode)) { errno = ENOTDIR; return -1; }
+    if (!__allowed_cd_to_path(@(resolved)) || access(resolved, X_OK) != 0) {
+        errno = EACCES;
+        return -1;
+    }
+    if (physical) {
+        pthread_mutex_lock(&cwdMutex);
+        bool owned = cwdOwner == currentSession;
+        bool changed = owned && [NSFileManager.defaultManager changeCurrentDirectoryPath:@(resolved)];
+        pthread_mutex_unlock(&cwdMutex);
+        if (!changed) { errno = owned ? EACCES : EBUSY; return -1; }
+    }
+    ios_session_write_lock(currentSession);
+    if (strcmp(currentSession->currentDir, resolved)) {
+        strlcpy(currentSession->previousDirectory, currentSession->currentDir, MAXPATHLEN);
+        strlcpy(currentSession->currentDir, resolved, MAXPATHLEN);
+    }
+    ios_session_write_unlock(currentSession);
+    return 0;
 }
 
-// For some Unix commands that call fchdir (including vim):
-#undef fchdir
-int ios_fchdir(const int fd) {
-    while (cleanup_counter > 0) { } // Don't chdir while a command is ending.
-    // Use chdir_mtx (not pid_mtx) so directory changes can't be held hostage by
-    // the ios_fork/ios_storeThreadId contract or by spurious-unlock corruption.
-    pthread_mutex_lock(&chdir_mtx);
-    int result = fchdir(fd);
-    if (result < 0) {
-        pthread_mutex_unlock(&chdir_mtx);
-        return result;
-    }
-    // We managed to change the directory. Update currentSession as well:
-    // Was that allowed?
-    // Allowed "cd" = below miniRoot *or* below localMiniRoot
-    NSFileManager *fileManager = [[NSFileManager alloc] init];
-    NSString* resultDir = [fileManager currentDirectoryPath];
-
-    if (__allowed_cd_to_path(resultDir)) {
-        if (currentSession != NULL) {
-            strcpy(currentSession->previousDirectory, currentSession->currentDir);
-            strcpy(currentSession->currentDir, [resultDir UTF8String]);
-        }
-        errno = 0;
-        pthread_mutex_unlock(&chdir_mtx);
-        return 0;
-    }
-
-    errno = EACCES; // Permission denied
-    if (currentSession == NULL) {
-        pthread_mutex_unlock(&chdir_mtx);
-        return -1;
-    }
-    // If the user tried to go above the miniRoot, set it to miniRoot
-    if ([miniRoot hasPrefix:resultDir]) {
-        [fileManager changeCurrentDirectoryPath:miniRoot];
-        strcpy(currentSession->currentDir, [miniRoot UTF8String]);
-        strcpy(currentSession->previousDirectory, currentSession->currentDir);
-    } else {
-        // go back to where we were before:
-        [fileManager changeCurrentDirectoryPath:[NSString stringWithCString:currentSession->currentDir encoding:NSUTF8StringEncoding]];
-    }
-    pthread_mutex_unlock(&chdir_mtx);
-    return -1;
+int chdir(const char *path) {
+    return changeSessionDirectory(@(path), is_command_thread);
 }
 
-int ios_fchdir_nolock(const int fd) {
-    // NSLog(@"fchdir_nolock: %x thread %x\n", fd, pthread_self());
-    // Same function as fchdir, except it does not lock. To be called when resetting directory after fork().
-    while (cleanup_counter > 0) { } // Don't chdir while a command is ending.
-    int result = fchdir(fd);
-    if (result < 0) {
-        return result;
-    }
-    // We managed to change the directory. Update currentSession as well:
-    // Was that allowed?
-    // Allowed "cd" = below miniRoot *or* below localMiniRoot
-    NSFileManager *fileManager = [[NSFileManager alloc] init];
-    NSString* resultDir = [fileManager currentDirectoryPath];
-    // NSLog(@"fchdir_nolock, success: %s\n", resultDir.UTF8String);
-
-    if (__allowed_cd_to_path(resultDir)) {
-        if (currentSession != NULL) {
-            strcpy(currentSession->previousDirectory, currentSession->currentDir);
-            strcpy(currentSession->currentDir, [resultDir UTF8String]);
-        }
-        errno = 0;
-        return 0;
-    }
-
-    errno = EACCES; // Permission denied
-    if (currentSession == NULL) {
-        return -1;
-    }
-    // If the user tried to go above the miniRoot, set it to miniRoot
-    if ([miniRoot hasPrefix:resultDir]) {
-        [fileManager changeCurrentDirectoryPath:miniRoot];
-        strcpy(currentSession->currentDir, [miniRoot UTF8String]);
-        strcpy(currentSession->previousDirectory, currentSession->currentDir);
-    } else {
-        // go back to where we were before:
-        [fileManager changeCurrentDirectoryPath:[NSString stringWithCString:currentSession->currentDir encoding:NSUTF8StringEncoding]];
-    }
-    // NSLog(@"fchdir_nolock, failure\n");
-    return -1;
+int ios_fchdir(int fd) {
+    char path[PATH_MAX];
+    if (fcntl(fd, F_GETPATH, path) < 0) return -1;
+    return chdir(path);
 }
 
-int chdir_nolock(const char* path) {
-    // NSLog(@"chdir_nolock: %s thread %x\n", path, pthread_self());
-    // Same function as chdir, except it does not lock. To be called from ios_releaseThread*()
-    NSFileManager *fileManager = [[NSFileManager alloc] init];
-    NSString* newDir = @(path);
-    BOOL isDir;
-    // Check for permission and existence:
-    if (![fileManager fileExistsAtPath:newDir isDirectory:&isDir]) {
-        errno = ENOENT; // No such file or directory
-        return -1;
-    }
-    if (!isDir) {
-        errno = ENOTDIR; // Not a directory
-        return -1;
-    }
-    if (![fileManager isReadableFileAtPath:newDir] ||
-        ![fileManager changeCurrentDirectoryPath:newDir]) {
-        errno = EACCES; // Permission denied
-        return -1;
-    }
-    
-    // We managed to change the directory.
-    // Was that allowed?
-    // Allowed "cd" = below miniRoot *or* below localMiniRoot
-    NSString* resultDir = [fileManager currentDirectoryPath];
-    if (resultDir == nil) {
-        resultDir = newDir;
-    }
-
-    if (__allowed_cd_to_path(resultDir)) {
-        if (currentSession != NULL) {
-            strcpy(currentSession->currentDir, [resultDir UTF8String]);
-        }
-        NSLog(@"allowed directory change, returning\n");
-        errno = 0;
-        return 0;
-    }
-    
-    errno = EACCES; // Permission denied
-    if (currentSession == NULL) {
-        return -1;
-    }
-    // If the user tried to go above the miniRoot, set it to miniRoot
-    if ([miniRoot hasPrefix:resultDir]) {
-        [fileManager changeCurrentDirectoryPath:miniRoot];
-        strcpy(currentSession->currentDir, [miniRoot UTF8String]);
-        strcpy(currentSession->previousDirectory, currentSession->currentDir);
-    } else {
-        // go back to where we were before:
-        [fileManager changeCurrentDirectoryPath:[NSString stringWithCString:currentSession->currentDir encoding:NSUTF8StringEncoding]];
-    }
-    return -1;
-}
-
-// For some Unix commands that call chdir:
-// Is also called at the end of the execution of each command
-int chdir(const char* path) {
-    while (cleanup_counter > 0) { } // Don't chdir while a command is ending.
-    // Use chdir_mtx (not pid_mtx) so directory changes can't be held hostage by
-    // the ios_fork/ios_storeThreadId contract or by spurious-unlock corruption.
-    // This affects every libc::chdir caller in the process — Rust's
-    // std::env::set_current_dir, vim's chdir, etc.
-    pthread_mutex_lock(&chdir_mtx);
-    NSFileManager *fileManager = [[NSFileManager alloc] init];
-    NSString* newDir = @(path);
-    BOOL isDir;
-    // Check for permission and existence:
-    if (![fileManager fileExistsAtPath:newDir isDirectory:&isDir]) {
-        errno = ENOENT; // No such file or directory
-        pthread_mutex_unlock(&chdir_mtx);
-        return -1;
-    }
-    if (!isDir) {
-        errno = ENOTDIR; // Not a directory
-        pthread_mutex_unlock(&chdir_mtx);
-        return -1;
-    }
-    if (![fileManager isReadableFileAtPath:newDir] ||
-        ![fileManager changeCurrentDirectoryPath:newDir]) {
-        errno = EACCES; // Permission denied
-        pthread_mutex_unlock(&chdir_mtx);
-        return -1;
-    }
-
-    // We managed to change the directory.
-    // Was that allowed?
-    // Allowed "cd" = below miniRoot *or* below localMiniRoot
-    NSString* resultDir = [fileManager currentDirectoryPath];
-
-    if (__allowed_cd_to_path(resultDir)) {
-        if (currentSession != NULL) {
-            strcpy(currentSession->currentDir, [resultDir UTF8String]);
-        }
-        pthread_mutex_unlock(&chdir_mtx);
-        errno = 0;
-        return 0;
-    }
-
-    errno = EACCES; // Permission denied
-    if (currentSession == NULL) {
-        pthread_mutex_unlock(&chdir_mtx);
-        return -1;
-    }
-    // If the user tried to go above the miniRoot, set it to miniRoot
-    if ([miniRoot hasPrefix:resultDir]) {
-        [fileManager changeCurrentDirectoryPath:miniRoot];
-        strcpy(currentSession->currentDir, [miniRoot UTF8String]);
-        strcpy(currentSession->previousDirectory, currentSession->currentDir);
-    } else {
-        // go back to where we were before:
-        [fileManager changeCurrentDirectoryPath:[NSString stringWithCString:currentSession->currentDir encoding:NSUTF8StringEncoding]];
-    }
-    pthread_mutex_unlock(&chdir_mtx);
-    return -1;
+int ios_fchdir_nolock(int fd) {
+    return ios_fchdir(fd);
 }
 
 int too_many_scripts(int argc, char** argv) {
@@ -1407,16 +1256,14 @@ int sw_vers(int argc, char** argv) {
     return 0;
 }
 
-extern void newPreviousDirectory(void);
 
 int cd_main(int argc, char** argv) {
     if (currentSession == NULL) {
       return 1;
     }
-    NSFileManager *fileManager = [[NSFileManager alloc] init];
-  
+    NSString *newDir;
     if (argc > 1) {
-        NSString* newDir = @(argv[1]);
+        newDir = @(argv[1]);
         if (strcmp(argv[1], "-") == 0) {
             // "cd -" option to pop back to previous directory
             newDir = @(currentSession->previousDirectory);
@@ -1437,18 +1284,13 @@ int cd_main(int argc, char** argv) {
             NSString *key = @(ios_getBookmarkedVersion(newDir.UTF8String));
             function(key);
         }
-        __cd_to_dir(newDir, fileManager);
-    } else { // [cd] Help, I'm lost, bring me back home
-        if (miniRoot != nil) {
-            [fileManager changeCurrentDirectoryPath:miniRoot];
-        } else {
-            [fileManager changeCurrentDirectoryPath:[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) lastObject]];
-        }
-        strcpy(currentSession->previousDirectory, currentSession->currentDir);
-        strcpy(currentSession->currentDir, fileManager.currentDirectoryPath.UTF8String);
+    } else {
+        newDir = miniRoot ?: NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).lastObject;
     }
-
-    newPreviousDirectory(); // If a command is running, this changes the directory it goes back to.
+    if (changeSessionDirectory(newDir, is_command_thread) != 0) {
+        fprintf(thread_stderr, "cd: %s: %s\n", newDir.UTF8String, strerror(errno));
+        return 1;
+    }
     return 0;
 }
 
@@ -1552,123 +1394,21 @@ FILE* ios_popen(const char* inputCmd, const char* type) {
     return NULL;
 }
 
-// small function, behaves like strstr but skips quotes (Yury Korolev)
-char *strstrquoted(char* str1, char* str2) {
-    
-    if (str1 == NULL || str2 == NULL) {
-        return NULL;
-    }
-    size_t len1 = strlen(str1);
-    size_t len2 = strlen(str2);
-    
-    if (len1 < len2) {
-        return NULL;
-    }
-    
-    if (strcmp(str1, str2) == 0) {
-        return str1;
-    }
-    
-    char quotechar = 0;
-    int esclen = 0;
-    int matchlen = 0;
-    
-    for (int i = 0; i < len1; i++) {
-        char ch = str1[i];
-        if (quotechar) {
-            if (ch == '\\') {
-                esclen++;
-                continue;
-            }
-            
-            if (ch == quotechar) {
-                if (esclen % 2 == 1) {
-                    esclen = 0;
-                    continue;
-                }
-                quotechar = 0;
-                esclen = 0;
-                continue;
-            }
-            
-            esclen = 0;
-            continue;
-        }
-        
-        if (ch == '"' || ch == '\'') {
-            if (esclen % 2 == 0) {
-                quotechar = ch;
-            }
-            matchlen = 0;
-            esclen = 0;
-            continue;
-        }
-        
-        if (ch == '\\') {
-            esclen++;
-        }
-        
-        if (str2[matchlen] == ch) {
-            matchlen++;
-            if (matchlen == len2) {
-                return str1 + i - matchlen + 1;
-            }
-            continue;
-        }
-        
-        matchlen = 0;
-    }
-    return NULL;
+char *strstrquoted(char *text, char *token) {
+    return ios_shell_find(text, token);
 }
 
-static char* concatenateArgv(char* const argv[]) {
-    int argc = 0;
-    int cmdLength = 0;
-    // concatenate all arguments into a big command.
-    // We need this because some programs call execv() with a single string: "ssh hg@bitbucket.org 'hg -R ... --stdio'"
-    // So we rely on ios_system to break them into chunks.
-    while(argv[argc] != NULL) { cmdLength += strlen(argv[argc]) + 1; argc++;}
-    if (argc == 0) return NULL; // safeguard check
-    char* cmd = malloc((cmdLength  + 3 * argc + 1) * sizeof(char)); // space for quotes
-    strcpy(cmd, argv[0]);
-    argc = 1;
-    char recordSeparator = 0x1e;
-    while (argv[argc] != NULL) {
-        // Always enclose the arguments into something (either "...", '...' or recordSeparator...recordSeparator
-        // if (strstrquoted(argv[argc], " ") || strstrquoted(argv[argc], "\\"))
-        {
-            // argument contains spaces or escaped characters. Enclose it into quotes:
-            if (strstr(argv[argc], "\"") == NULL) { // We're looking for quotes, so strstr, not strstrquoted
-                // argument does not contain ". Enclose with "
-                strcat(cmd, " \"");
-                strcat(cmd, argv[argc]);
-                strcat(cmd, "\"");
-                argc++;
-                continue;
-            } else if (strstr(argv[argc], "'") == NULL) { // We're looking for quotes, so strstr, not strstrquoted
-                // argument does not contain '. Enclose with '
-                strcat(cmd, " '");
-                strcat(cmd, argv[argc]);
-                strcat(cmd, "'");
-                argc++;
-                continue;
-            } else if (strchr(argv[argc], recordSeparator) == NULL) {
-                // Argument contains spaces and double and single quotes. We use recordSeparator to mark begin and end:
-                strcat(cmd, " ");
-                strncat(cmd, &recordSeparator, 1);
-                strcat(cmd, argv[argc]);
-                strncat(cmd, &recordSeparator, 1);
-                argc++;
-                continue;
-            }
-            if (strstrquoted(argv[argc], " "))
-                NSLog(@"Argument contains spaces, double quotes, single quotes and recordSeparator");
-        }
-        strcat(cmd, " ");
-        strcat(cmd, argv[argc]);
-        argc++;
+// Legacy sh_main takes a shell command followed by literal arguments.
+static char *concatenateArgv(char *const argv[]) {
+    if (!argv[0]) return NULL;
+    NSMutableString *command = [NSMutableString stringWithUTF8String:argv[0]];
+    for (int i = 1; argv[i]; i++) {
+        NSString *word = [NSString stringWithUTF8String:argv[i]];
+        if (!word) return NULL;
+        [command appendFormat:@" '%@'", [word stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"
+                                                                            options:NSLiteralSearch range:NSMakeRange(0, word.length)]];
     }
-    return cmd;
+    return command ? strdup(command.UTF8String) : NULL;
 }
 
 int pbpaste(int argc, char** argv) {
@@ -2124,13 +1864,13 @@ int sh_main(int argc, char** argv) {
 }
 
 
-int ios_execv(const char *path, char* const argv[]) {
-    // path and argv[0] are the same (not in theory, but in practice, since Python wrote the command)
-    // start "child" with the child streams:
-    char* cmd = concatenateArgv(argv);
-    int returnValue = ios_system(cmd);
-    free(cmd);
-    return returnValue;
+static int ios_run_command(const char *inputCmd, char *const literalArgv[]);
+
+int ios_execv(const char *path, char *const argv[]) {
+    // execvp (including find -exec) already has argument boundaries.
+    // Never feed filenames or the executable name back through the shell.
+    if (!argv || !argv[0]) return -1;
+    return ios_run_command(argv[0], argv);
 }
 
 int ios_execve(const char *path, char* const argv[], char* envp[]) {
@@ -2367,12 +2107,8 @@ void ios_switchSession(const void* sessionId) {
         currentSession->context = sessionId;
     }
 
-    // Synchronize current directory with session's stored directory
-    NSFileManager *fileManager = [[NSFileManager alloc] init];
-    NSString* currentSessionDir = [NSString stringWithCString:currentSession->currentDir encoding:NSUTF8StringEncoding];
-    if (![currentSessionDir isEqualToString:[fileManager currentDirectoryPath]]) {
-        [fileManager changeCurrentDirectoryPath:currentSessionDir];
-    }
+    // Switching a session selects logical state only. acquireCwd installs
+    // the directory once the previous session's last worker has finished.
 
     // Update standard streams to session defaults (if they're not custom streams)
     // Note: This behavior mirrors original code, though it seems questionable
@@ -2387,15 +2123,8 @@ void ios_switchSession(const void* sessionId) {
     }
 }
 
-void ios_setDirectoryURL(NSURL* workingDirectoryURL) {
-    NSFileManager *fileManager = [[NSFileManager alloc] init];
-    [fileManager changeCurrentDirectoryPath:[workingDirectoryURL path]];
-    if (currentSession != NULL) {
-        NSString* currentSessionDir = [NSString stringWithCString:currentSession->currentDir encoding:NSUTF8StringEncoding];
-        if ([currentSessionDir isEqualToString:[fileManager currentDirectoryPath]]) return;
-        strcpy(currentSession->previousDirectory, currentSession->currentDir);
-        strcpy(currentSession->currentDir, [[workingDirectoryURL path] UTF8String]);
-    }
+void ios_setDirectoryURL(NSURL *url) {
+    if (url.isFileURL) changeSessionDirectory(url.path, false);
 }
 
 void ios_closeSession(const void* sessionId) {
@@ -2738,152 +2467,8 @@ NSArray* commandsAsArray(void) {
     return commandList.allKeys;
 }
 
-// for output file names, arguments: returns a pointer to
-// immediately after the end of the argument, or NULL.
-// Method:
-//   - if argument begins with ", go to next unescaped "
-//   - if argument begins with ', go to next unescaped '
-//   - otherwise, move to next unescaped space
-//
-// Must be combined with another function to remove backslash.
-
-// Aux function:
-static void* nextUnescapedCharacter(const char* str, const char c) {
-    char* nextOccurence = strchr(str, c);
-    if ((str[0] == '\\') && (str[1] == c)) {
-        // str *starts* with the escaped character, no need to search before that '\'
-        nextOccurence = strchr(str + 2, c);
-    }
-    while (nextOccurence != NULL) {
-        if ((nextOccurence > str + 1) && (*(nextOccurence - 1) == '\\')) {
-            // There is a backlash before the character.
-            int numBackslash = 0;
-            char* countBack = nextOccurence - 1;
-            while ((countBack > str) && (*countBack == '\\')) { numBackslash++; countBack--; }
-            if (numBackslash % 2 == 0) return nextOccurence; // even number of backslash
-        } else return nextOccurence;
-        nextOccurence = strchr(nextOccurence + 1, c);
-    }
-    return nextOccurence;
-}
-
-static char* getLastCharacterOfArgument(const char* argument) {
-    // Problem: perl -e 'install([ from_to => {@ARGV}, verbose => '\''0'\'', uninstall_shadows => '\''0'\'', dir_mode => '\''755'\'' ]);'
-    // Should become: "perl", "-e", "install([ from_to => {@ARGV}, verbose => '0', uninstall_shadows => '0', dir_mode => '755' ]);"
-    // If there is no space after the end quote, keep concatenating the argument.
-    char recordSeparator = 0x1e;
-    if (strlen(argument) == 0) return NULL; // be safe
-    if (argument[0] == '"') {
-        char* endquote = nextUnescapedCharacter(argument + 1, '"');
-        if (endquote != NULL) {
-            // Is there a space after the endquote?
-            if (strlen(endquote) <= 1) { return endquote + 1; } // last character
-            if (endquote[1] == ' ') { return endquote + 1; } // space after endquote, we're good
-            if (strncmp(endquote, "\"\\\"\"", 3) == 0 ) {
-                // Perl (for example) wrote here: "\"" and if the substitution works we get " inside the argument
-                // We rewrite the argument here (it gets shorter):
-                char* write = endquote;
-                for (char* read = endquote + 3; *read != 0; read++, write++) {
-                    *write = *read;
-                }
-                write[0] = 0;
-                return getLastCharacterOfArgument(endquote + 1);
-            }
-            // After quote non space character, we should continue till space:
-            // `ssh "user name"@localhost`
-            return nextUnescapedCharacter(endquote + 1, ' ');
-        }
-        return NULL;
-    } else if (argument[0] == '\'') {
-        char* endquote = nextUnescapedCharacter(argument + 1, '\'');
-        if (endquote != NULL) {
-            // Is there a space after the endquote?
-            if (strlen(endquote) <= 1) { return endquote + 1; } // last character
-            if (endquote[1] == ' ') { return endquote + 1; } // space after endquote, we're good
-            if (strncmp(endquote, "'\\''", 3) == 0 ) {
-                // Perl (for example) wrote here: '\'' and if the substitution works we get ' inside the argument
-                // We rewrite the argument here (it gets shorter):
-                // /!\ There could be other cases, e.g. '"', but why would they do that?
-                char* write = endquote;
-                for (char* read = endquote + 3; *read != 0; read++, write++) {
-                    *write = *read;
-                }
-                write[0] = 0;
-                return getLastCharacterOfArgument(endquote);
-            }
-            // After quote non space character, we should continue till space
-            // `ssh "user name"@localhost`
-            return nextUnescapedCharacter(endquote + 1, ' ');
-        }
-        return NULL;
-    } else if (argument[0] == recordSeparator) {
-        char* endquote = strchr(argument + 1, recordSeparator);
-        if (endquote == NULL) return NULL; // be safe (see #153)
-        return endquote + 1;
-    }
-    // TODO: the last character of the argument could also be '<' or '>' (vim does that, with no space after file name)
-    else return nextUnescapedCharacter(argument + 1, ' ');
-}
-
-// remove quotes at the beginning of argument if there's a balancing one at the end
-static char* unquoteArgument(char* argument) {
-    if (argument[0] == '"') {
-        if (argument[strlen(argument) - 1] == '"') {
-            argument[strlen(argument) - 1] = 0x0;
-            return argument + 1;
-        }
-    }
-    if (argument[0] == '\'') {
-        if (argument[strlen(argument) - 1] == '\'') {
-            argument[strlen(argument) - 1] = 0x0;
-            return argument + 1;
-        }
-    }
-    char recordSeparator = 0x1e;
-    if (argument[0] == recordSeparator) {
-        if (argument[strlen(argument) - 1] == recordSeparator) {
-            argument[strlen(argument) - 1] = 0x0;
-            return argument + 1;
-        }
-    }
-    // no quotes at the beginning: replace all escaped characters:
-    // '\x' -> x
-    char* nextOccurence = strchr(argument, '\\');
-    while ((nextOccurence != NULL) && (strlen(nextOccurence) > 0)) {
-        memmove(nextOccurence, nextOccurence + 1, strlen(nextOccurence + 1) + 1);
-        // strcpy(nextOccurence, nextOccurence + 1);
-        nextOccurence = strchr(nextOccurence + 1, '\\');
-    }
-    return argument;
-}
-
-
-static int isRealCommand(const char* fileName) {
-    // File exists, is executable, not a directory.
-    // We check whether: a) its size is > 0 and b) it is not a Mach-O binary
-    int returnValue = false;
-    struct stat sb;
-    if (stat(fileName, &sb) == 0) {
-        // We can have an empty file with the same name in the path, to fool which():
-        if (sb.st_size == 0) {
-            return false;
-        }
-        // Not an empty file, so let's check its magic number:
-        int fd = open(fileName, O_RDONLY);
-        if (fd > 0) {
-            char res[4];
-            ssize_t retval = read(fd, &res, 4);
-            if (retval == 4) {
-                // MH_MAGIC_64 = 0xfeedfacf
-                if ((res[0] != '\xcf') || (res[1] != '\xfa') || (res[2] != '\xed') || (res[3] != '\xfe')) {
-                    // it's not a Mach-O binary:
-                    returnValue = true;
-                }
-            }
-            close (fd);
-        }
-    }
-    return returnValue;
+static char *getLastCharacterOfArgument(const char *argument) {
+    return ios_shell_find(argument, " ");
 }
 
 static bool isBackgroundCommand(char* command) {
@@ -2914,65 +2499,30 @@ static bool isBackgroundCommand(char* command) {
     return false;
 }
 
-NSString* beforeScriptCommandName(NSString* scriptName) {
-    // scans the PATH for a binary that has the name script and non-null size,
-    // checks whether it has wasm signature, if so insert "wasm" before script name.
-    BOOL isDir = false;
-    NSFileManager *fileManager = [[NSFileManager alloc] init];
-    directoriesInPath = [fullCommandPath componentsSeparatedByString:@":"];
-    for (NSString* path in directoriesInPath) {
-        // If we don't have access to the path component, there's no point in continuing:
-        if (![fileManager fileExistsAtPath:path isDirectory:&isDir]) continue;
-        if (!isDir) continue; // same in the (unlikely) event the path component is not a directory
-        NSString* locationName;
-        // search for 3 possibilities: name, name.wasm3 and name.wasm
-        locationName = [path stringByAppendingPathComponent:scriptName];
-        bool fileFound = [fileManager fileExistsAtPath:locationName isDirectory:&isDir];
-        fileFound = fileFound && !isDir;
-        if (!fileFound) {
-            locationName = [[path stringByAppendingPathComponent:scriptName] stringByAppendingString:@".wasm3"];
-            fileFound = [fileManager fileExistsAtPath:locationName isDirectory:&isDir];
-            fileFound = fileFound && !isDir;
-        }
-        if (!fileFound) {
-            locationName = [[path stringByAppendingPathComponent:scriptName] stringByAppendingString:@".wasm"];
-            fileFound = [fileManager fileExistsAtPath:locationName isDirectory:&isDir];
-            fileFound = fileFound && !isDir;
-        }
-        if (!fileFound) continue;
-        // isExecutableFileAtPath replies "NO" even if file has x-bit set.
-        // if (![fileManager  isExecutableFileAtPath:cmdname]) continue;
-        struct stat sb;
-        // Files inside the Application Bundle will always have "x" removed. Don't check.
-        if (!([path containsString: [[NSBundle mainBundle] resourcePath]]) // Not inside the App Bundle
-            && !((stat(locationName.UTF8String, &sb) == 0))) // file exists, is not a directory
-            continue;
-        // At this point the file exists, is a file.
-        if (!isRealCommand(locationName.UTF8String)) // if it's one of our fake commands, search is over.
-            return NULL;
-        NSData *data = [NSData dataWithContentsOfFile:locationName]; // You have the data. Conversion to String probably failed.
-        NSString *fileContent = [[NSString alloc]initWithData:data encoding:NSUTF8StringEncoding];
-        if ((fileContent == nil) && (data.length > 0)) {
-            // Conversion to string failed with UTF8. Try with Ascii as a backup:
-            fileContent =  [[NSString alloc]initWithData:data encoding:NSASCIIStringEncoding];
-        }
-        NSString* signature;
-        // Detect WebAssembly file signature: '\0asm' (begins with 0, so not a string)
-        if ((data.length >0) && (((char*)data.bytes)[0] == 0)) {
-            // fileContent = [[NSString alloc]initWithData:data encoding:NSASCIIStringEncoding];
-            NSRange signatureRange = NSMakeRange(1, 3);
-            signature = [fileContent substringWithRange:signatureRange];
-        }
-        if ([signature isEqualToString:@"asm"]) {
-            return [@"wasm " stringByAppendingString:locationName];
-        }
-    }
-    // We didn't find anything, no change to scriptName
-    return NULL;
+int ios_system(const char *inputCmd) {
+    return ios_run_command(inputCmd, NULL);
 }
 
+static int ios_dispatch_command(const char *inputCmd, char *const literalArgv[]);
 
-int ios_system(const char* inputCmd) {
+static int ios_run_command(const char *inputCmd, char *const literalArgv[]) {
+    if (!currentSession) ios_switchSession(default_session_id);
+    int error = currentSession ? acquireCwd() : ENOENT;
+    if (error) {
+        ios_storeThreadId(0);
+        if (error == ECANCELED) return 130;
+        fprintf(thread_stderr ?: stderr, "Cannot enter working directory: %s\n", strerror(error));
+        return 1;
+    }
+
+    int result;
+    pthread_cleanup_push(releaseCwd, NULL);
+    result = ios_dispatch_command(inputCmd, literalArgv);
+    pthread_cleanup_pop(1);
+    return result;
+}
+
+static int ios_dispatch_command(const char *inputCmd, char *const literalArgv[]) {
     // Clear cancel flag from any previous command
     if (currentSession != NULL) {
         ios_session_clear_cancel(currentSession);
@@ -2980,7 +2530,7 @@ int ios_system(const char* inputCmd) {
 
     NSLog(@"command = %s pid= %d\n", inputCmd, ios_currentPid());
 
-    // Lock mutex to protect global state (fullCommandPath, directoriesInPath, etc.)
+    // Lock mutex to protect global state
     // during parallel pipeline execution
     pthread_mutex_lock(&ios_system_mutex);
 
@@ -2994,20 +2544,7 @@ int ios_system(const char* inputCmd) {
     char* outputFileMarker = 0;
     char* inputFileMarker = 0;
     char* errorFileMarker = 0;
-    char* scriptName = 0; // interpreted commands
     bool  sharedErrorOutput = false;
-    NSFileManager *fileManager = [[NSFileManager alloc] init];
-    // NSLog(@"ios_system, stdout %d \n", thread_stdout == NULL ? 0 : fileno(thread_stdout));
-    // NSLog(@"ios_system, stderr %d \n", thread_stderr == NULL ? 0 : fileno(thread_stderr));
-
-    // Ensure we have a session (thread-safe, creates default if needed)
-    if (currentSession == NULL) {
-        ios_session_manager_init();
-        currentSessionRef = ios_session_get_or_create(default_session_id);
-        currentSession = ios_session_get_params(currentSessionRef);
-        currentSession->context = default_session_id;
-    }
-
     currentSession->global_errno = 0;
     NSLog(@"Starting command: %s currentSession->isMainThread: %d", inputCmd, currentSession->isMainThread);
     // Don't start if the command is NULL:
@@ -3026,18 +2563,8 @@ int ios_system(const char* inputCmd) {
     char* cmd = strdup(inputCmd);
     char* maxPointer = cmd + strlen(cmd);
     char* originalCommand = cmd;
-    // fprintf(thread_stderr, "Command sent: %s \n", cmd); fflush(stderr);
-    if (cmd[0] == '"') {
-        // Command was enclosed in quotes (almost always with Vim)
-        // It can also be the executable enclose in quotes
-        char* endCmd = strstr(cmd + 1, "\""); // find closing quote
-        if (endCmd) {
-            cmd = cmd + 1; // remove starting quote
-            endCmd[0] = ' ';
-            assert(endCmd < maxPointer);
-        }
-        // assert(cmd + strlen(cmd) < maxPointer);
-    }
+    command = cmd;
+    if (literalArgv) goto configureStreams;
     if (cmd[0] == '(') {
         // Standard vim encoding: command between parentheses
         command = cmd + 1;
@@ -3055,7 +2582,7 @@ int ios_system(const char* inputCmd) {
     char* firstSpace = strstrquoted(commandForParsing, " ");
     while (firstSpace != NULL) {
         *firstSpace = 0;
-        char* equalSign = strchr(commandForParsing, '=');
+        char* equalSign = strstrquoted(commandForParsing, "=");
         if (equalSign == NULL) break;
         *equalSign = 0;
         ios_setenv(commandForParsing, equalSign+1, 1);
@@ -3071,6 +2598,7 @@ int ios_system(const char* inputCmd) {
             free(originalCommand);
             originalCommand = strdup(newName);
             cmd = originalCommand;
+            maxPointer = cmd + strlen(cmd);
             command = originalCommand;
         }
     }
@@ -3081,17 +2609,9 @@ int ios_system(const char* inputCmd) {
     char* expandedCmd = ios_expand_substitutions(command);
     pthread_mutex_lock(&ios_system_mutex);
     if (expandedCmd != NULL && expandedCmd != command) {
-        // Substitution occurred, use expanded version
-        if (command != originalCommand && command != cmd) {
-            free((char*)command);
-        }
-        command = expandedCmd;
-        // Update originalCommand to track the new allocation
-        if (originalCommand != cmd) {
-            free(originalCommand);
-        }
-        originalCommand = (char*)command;
-        cmd = originalCommand;
+        free(originalCommand);
+        originalCommand = cmd = command = expandedCmd;
+        maxPointer = cmd + strlen(cmd);
     }
 
     // PHASE 2.6: Semicolon handling (sequential execution)
@@ -3194,6 +2714,7 @@ int ios_system(const char* inputCmd) {
                 // After alias expansion, the new command replaces the old one:
                 originalCommand = newCommand;
                 cmd = newCommand;
+                maxPointer = cmd + strlen(cmd);
                 command = newCommand;
             }
         }
@@ -3240,6 +2761,7 @@ int ios_system(const char* inputCmd) {
         free(originalCommand);
         return result;
     }
+configureStreams:
     // Search for input, output and error redirection
     // They can be in any order, although the usual are:
     // command < input > output 2> error, command < input > output 2>&1 or command < input >& output
@@ -3247,7 +2769,7 @@ int ios_system(const char* inputCmd) {
     // Search for input file "< " and output file " >"
     if (!inputFileMarker) inputFileMarker = command;
     outputFileMarker = inputFileMarker;
-    functionParameters *params = (functionParameters*) malloc(sizeof(functionParameters));
+    functionParameters *params = calloc(1, sizeof(*params));
     if (params == NULL) {
         NSLog(@"Unable to allocate params in ios_system");
         ios_storeThreadId(0);
@@ -3267,10 +2789,7 @@ int ios_system(const char* inputCmd) {
     child_stdin = child_stdout = child_stderr = NULL;
     params->argc = 0; params->argv = 0; params->argv_ref = 0;
     params->function = NULL; params->isPipeOut = false; params->isPipeErr = false;
-    // Only scan for input / output if there is no argument marker
-    char recordSeparator = 0x1e;
-    char* recordSeparatorPosition = strchr(inputFileMarker, recordSeparator);
-    if (recordSeparatorPosition == NULL) {
+    if (!literalArgv) {
         // scan until first "<" (input file)
         inputFileMarker = strstrquoted(inputFileMarker, "<");
         // scan until first non-space character:
@@ -3430,11 +2949,6 @@ int ios_system(const char* inputCmd) {
         // There was a test " && (params->stdout == NULL)" below. Why?
         if (outputFileMarker) outputFileMarker[0] = 0x0; // There
         if (errorFileMarker) errorFileMarker[0] = 0x0;
-        // strip filenames of quotes, if any:
-        if (outputFileName) outputFileName = unquoteArgument(outputFileName);
-        if (inputFileName) inputFileName = unquoteArgument(inputFileName);
-        if (errorFileName) errorFileName = unquoteArgument(errorFileName);
-        //
         FILE* newStream;
         if (inputFileName) {
             newStream = fopen(ios_expandFilename(inputFileName), "r");
@@ -3473,21 +2987,27 @@ int ios_system(const char* inputCmd) {
             }
         }
         if (params->stderr == NULL) params->stderr = thread_stderr;
-    } // recordSeparator != NULL
+    }
     if (params->stdin == NULL) params->stdin = thread_stdin;
     if (params->stdout == NULL) params->stdout = thread_stdout;
     if (params->stderr == NULL) params->stderr = thread_stderr;
     NSLog(@"After files parsing, stdout %x stderr %x \n", params->stdout,  params->stderr);
     int argc = 0;
-    size_t numSpaces = 0;
-    // the number of arguments is *at most* the number of spaces plus one
-    char* str = command;
-    while(*str) if (*str++ == ' ') ++numSpaces;
-    char** argv = (char **)malloc(sizeof(char*) * (numSpaces + 2));
-    bool* dontExpand = malloc(sizeof(bool) * (numSpaces + 2));
-    // n spaces = n+1 arguments, plus null at the end
-    str = command;
-    while (*str) {
+    size_t capacity = 2; // first word and NULL sentinel
+    if (literalArgv) {
+        while (literalArgv[argc]) argc++;
+        capacity = argc + 1;
+    } else {
+        for (char *p = command; *p; p++) if (*p == ' ') capacity++;
+    }
+    char **argv = malloc(capacity * sizeof(*argv));
+    bool *dontExpand = calloc(capacity, sizeof(*dontExpand));
+    if (literalArgv) {
+        memcpy(argv, literalArgv, argc * sizeof(*argv));
+        memset(dontExpand, true, argc * sizeof(*dontExpand));
+    }
+    char *str = command;
+    while (!literalArgv && *str) {
         argv[argc] = str;
         dontExpand[argc] = false;
         argc += 1;
@@ -3495,8 +3015,8 @@ int ios_system(const char* inputCmd) {
         if ((argc == 2) && (strcmp(argv[0], "alias") == 0)) {
             // avoid issues with the syntax alias thing="other ~stuff", where ~stuff gets expanded.
             // We do that by changing it into alias thing "other ~stuff"
-            char* equalSignPosition = strchr(str, '=');
-            char* spacePosition = strchr(str, ' ');
+            char* equalSignPosition = strstrquoted(str, "=");
+            char* spacePosition = strstrquoted(str, " ");
             if ((spacePosition != NULL) && (equalSignPosition != NULL)) {
                 // There is both a space and an equal sign
                 if (spacePosition > equalSignPosition) {
@@ -3506,20 +3026,19 @@ int ios_system(const char* inputCmd) {
             }
         }
         char* end = getLastCharacterOfArgument(str);
-        bool mustBreak = (end == NULL) || (strlen(end) == 0);
+        bool mustBreak = end == NULL;
         if (!mustBreak) end[0] = 0x0;
-        if ((str[0] == '\'') || (str[0] == '"') || (str[0] == recordSeparator)) {
-            dontExpand[argc-1] = true; // don't expand arguments in quotes
-        }
+        // Quoted segments may follow an unquoted prefix (e.g. name='value').
+        dontExpand[argc-1] = strpbrk(str, "'\"\\") != NULL;
         argv[argc-1] = unquoteArgument(argv[argc-1]);
         if (mustBreak) break;
         str = end + 1;
-        assert(argc < numSpaces + 2);
+        assert((size_t)argc < capacity);
         while (str && (str[0] == ' ')) str++; // skip multiple spaces
     }
     argv[argc] = NULL;
     if (argc != 0) {
-        // So far, all arguments are pointers into originalCommand.
+        // These arguments point into originalCommand or the caller's argv.
         // We need to change them (environment variables expansion, ~ expansion, etc)
         // Duplicate everything so we can realloc:
         char** argv_copy = (char **)malloc(sizeof(char*) * (argc + 1));
@@ -3534,6 +3053,7 @@ int ios_system(const char* inputCmd) {
             if (strstrquoted (argv[i],"*") || strstrquoted (argv[i],"?") || strstrquoted (argv[i],"[")) {
                 glob_t gt;
                 if (glob(argv[i], 0, NULL, &gt) == 0) {
+                    free(argv[i]);
                     argc += gt.gl_matchc - 1;
                     argv = (char **)realloc(argv, sizeof(char*) * (argc + 1));
                     dontExpand = (bool *)realloc(dontExpand, sizeof(bool) * (argc + 1));
@@ -3557,17 +3077,7 @@ int ios_system(const char* inputCmd) {
             }
         }
         free(dontExpand);
-        // Now call the actual command:
-        // - is argv[0] a command that refers to a file? (either absolute path, or in $PATH)
-        //   if so, does it exist, does it have +x bit set, does it have #! python or #! lua on the first line?
-        //   if yes to all, call the relevant interpreter. Works for hg, for example.
-        if (argv[0][0] == '\\') {
-            // Just remove the \ at the beginning
-            // There can be several versions of a command (e.g. ls as precompiled and ls written in Python)
-            // The executable file has precedence, unless the user has specified they want the original
-            // version, by prefixing it with \. So "\ls" == always "our" ls. "ls" == maybe ~/Library/bin/ls
-            // (if it exists).
-            // It also cancels aliases.
+        if (!literalArgv && argv[0][0] == '\\') {
             size_t len_with_terminator = strlen(argv[0] + 1) + 1;
             memmove(argv[0], argv[0] + 1, len_with_terminator);
         } else  {
@@ -3589,220 +3099,21 @@ int ios_system(const char* inputCmd) {
                 strlcpy(currentSession->commandName[currentSession->numCommand], argv[0], NAME_MAX);
                 currentSession->numCommand += 1;
             }
-            BOOL isDir = false;
-            bool cmdIsAFile = false;
-            bool cmdIsReal = false;
-            bool cmdIsAPath = false;
             if ([commandName hasPrefix:@"~/"]) {
-                NSString* replacement_string = [NSString stringWithCString:(getenv("HOME")) encoding:NSUTF8StringEncoding];
-                NSString* test_string = @"~";
-                commandName = [commandName stringByReplacingOccurrencesOfString:test_string withString:replacement_string options:NULL range:NSMakeRange(0, 1)];
+                const char *home = ios_getenv("HOME");
+                if (home) commandName = [@(home) stringByAppendingPathComponent:[commandName substringFromIndex:2]];
             }
-            if ([fileManager fileExistsAtPath:commandName isDirectory:&isDir]  && (!isDir)) {
-                // File exists, is a file.
-                struct stat sb;
-                if (stat(commandName.UTF8String, &sb) == 0) {
-                    // File exists, is executable, not a directory.
-                    cmdIsAFile = true;
-                    // We can have an empty file with the same name in the path, to fool which():
-                    // We can also have a Mach-O binary with the same name in the path (in simulator, mostly)
-                    cmdIsReal = isRealCommand(commandName.UTF8String);
-                }
-            }
-            // if commandName contains "/", then it's a path, and we don't search for it in PATH.
-            cmdIsAPath = ([commandName rangeOfString:@"/"].location != NSNotFound);
-            if (!cmdIsAPath || cmdIsAFile) {
-                // We go through the path, because that command may be a file in the path
-                NSString* checkingPath = [NSString stringWithCString:getenv("PATH") encoding:NSUTF8StringEncoding];
-                if (! [fullCommandPath isEqualToString:checkingPath]) {
-                    fullCommandPath = checkingPath;
-                    directoriesInPath = [fullCommandPath componentsSeparatedByString:@":"];
-                }
-                for (NSString* path in directoriesInPath) {
-                    // If we don't have access to the path component, there's no point in continuing:
-                    if (![fileManager fileExistsAtPath:path isDirectory:&isDir]) continue;
-                    if (!isDir) continue; // same in the (unlikely) event the path component is not a directory
-                    NSString* locationName;
-                    if (!cmdIsAFile) {
-                        // search for 4 possibilities: name, name.bc, name.ll and name.wasm
-                        locationName = [path stringByAppendingPathComponent:commandName];
-                        bool fileFound = [fileManager fileExistsAtPath:locationName isDirectory:&isDir];
-                        fileFound = fileFound && !isDir;
-                        if (!fileFound) {
-                            locationName = [[path stringByAppendingPathComponent:commandName] stringByAppendingString:@".bc"];
-                            fileFound = [fileManager fileExistsAtPath:locationName isDirectory:&isDir];
-                            fileFound = fileFound && !isDir;
-                        }
-                        if (!fileFound) {
-                            locationName = [[path stringByAppendingPathComponent:commandName] stringByAppendingString:@".ll"];
-                            fileFound = [fileManager fileExistsAtPath:locationName isDirectory:&isDir];
-                            fileFound = fileFound && !isDir;
-                        }
-                        if (!fileFound) {
-                            locationName = [[path stringByAppendingPathComponent:commandName] stringByAppendingString:@".wasm3"];
-                            fileFound = [fileManager fileExistsAtPath:locationName isDirectory:&isDir];
-                            fileFound = fileFound && !isDir;
-                        }
-                        if (!fileFound) {
-                            locationName = [[path stringByAppendingPathComponent:commandName] stringByAppendingString:@".wasm"];
-                            fileFound = [fileManager fileExistsAtPath:locationName isDirectory:&isDir];
-                            fileFound = fileFound && !isDir;
-                        }
-                        if (!fileFound) continue;
-                        // isExecutableFileAtPath replies "NO" even if file has x-bit set.
-                        // if (![fileManager  isExecutableFileAtPath:cmdname]) continue;
-                        struct stat sb;
-                        // Files inside the Application Bundle will always have "x" removed. Don't check.
-                        if (!([path containsString: [[NSBundle mainBundle] resourcePath]]) // Not inside the App Bundle
-                            && !((stat(locationName.UTF8String, &sb) == 0))) // file exists, is not a directory
-                            continue;
-                    } else
-                        // if (cmdIsAFile) we are now ready to execute this file:
-                        locationName = commandName;
-                    if (([locationName hasSuffix:@".bc"]) || ([locationName hasSuffix:@".ll"])) {
-                        // CLANG bitcode. insert lli in front of argument list:
-                        argc += 1;
-                        argv = (char **)realloc(argv, sizeof(char*) * (argc + 1));
-                        // Move everything one step up
-                        for (int i = argc; i >= 1; i--) { argv[i] = argv[i-1]; }
-                        argv[1] = realloc(argv[1], strlen(locationName.UTF8String) + 1);
-                        strcpy(argv[1], locationName.UTF8String);
-                        argv[0] = strdup("lli"); // this argument is new
-                        break;
-                    } else if ([locationName hasSuffix:@".wasm"]) {
-                        // insert wasm in front of argument list:
-                        argc += 1;
-                        argv = (char **)realloc(argv, sizeof(char*) * (argc + 1));
-                        // Move everything one step up
-                        for (int i = argc-1; i >= 1; i--) { argv[i] = argv[i-1]; }
-                        argv[1] = realloc(argv[1], strlen(locationName.UTF8String) + 1);
-                        strcpy(argv[1], locationName.UTF8String);
-                        argv[0] = strdup("wasm"); // this argument is new
-                        break;
-                    } else if ([locationName hasSuffix:@".wasm3"]) {
-                        // insert wasm3 in front of argument list:
-                        // wasm3 is a WebAssembly interpreter that is faster than wasm, but does not handle exceptions or setjmp.
-                        argc += 1;
-                        argv = (char **)realloc(argv, sizeof(char*) * (argc + 1));
-                        // Move everything one step up
-                        for (int i = argc-1; i >= 1; i--) { argv[i] = argv[i-1]; }
-                        argv[1] = realloc(argv[1], strlen(locationName.UTF8String) + 1);
-                        strcpy(argv[1], locationName.UTF8String);
-                        argv[0] = strdup("wasm3"); // this argument is new
-                        break;
-                    } else {
-                        if (isRealCommand(locationName.UTF8String)) {
-                            cmdIsReal = true;
-                            NSData *data = [NSData dataWithContentsOfFile:locationName]; // You have the data. Conversion to String probably failed.
-                            NSString *fileContent = [[NSString alloc]initWithData:data encoding:NSUTF8StringEncoding];
-                            if ((fileContent == nil) && (data.length > 0)) {
-                                // Conversion to string failed with UTF8. Try with Ascii as a backup:
-                                fileContent =  [[NSString alloc]initWithData:data encoding:NSASCIIStringEncoding];
-                            }
-                            NSString* firstLine;
-                            if (fileContent != nil) {
-                                NSRange firstLineRange = [fileContent rangeOfString:@"\n"];
-                                if (firstLineRange.length > 0) {
-                                    firstLineRange.length = firstLineRange.location;
-                                } else {
-                                    firstLineRange.length = fileContent.length;
-                                }
-                                firstLineRange.location = 0;
-                                firstLine = [fileContent substringWithRange:firstLineRange];
-                            }
-                            if ([firstLine hasPrefix:@"#!"]) {
-                                // 1) get script language name
-                                // The last word of the line is the command. This covers all of the cases encountered:
-                                // "#! /usr/bin/python", "#! /usr/local/bin/python" and "#! /usr/bin/myStrangePath/python" are all OK.
-                                // We also accept "#! /usr/bin/env python" because it is used.
-                                // Special case: scripts that begin with "#! /bin/sh" will be executed with dash
-                                // And we want to accept "#! bc -l" too, so we can have multiple arguments.
-                                // Take alphanumericCharacterSet and invert it.
-                                firstLine = [firstLine substringFromIndex:2]; // remove "#!" at the beginning
-                                firstLine = [firstLine stringByTrimmingCharactersInSet: [NSCharacterSet whitespaceCharacterSet]]; // remove any extra space
-                                
-                                NSArray<NSString*> *firstLineComponents = [firstLine componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-                                NSMutableArray<NSString*> *components = [firstLineComponents mutableCopy];
-                                if ([components.firstObject hasSuffix:@"env"]) {
-                                    // /usr/bin/env <command>
-                                    [components removeObjectAtIndex:0];
-                                }
-                                // Extract stript name by removing the path:
-                                NSString* scriptNameString = components[0];
-                                NSCharacterSet* separators = [NSCharacterSet characterSetWithCharactersInString:@"/"];
-                                NSArray<NSString*> *scriptComponents = [scriptNameString componentsSeparatedByCharactersInSet:separators];
-                                scriptNameString = scriptComponents.lastObject;
-                                if ([scriptNameString isEqualToString:@"sh"])
-                                    scriptNameString = @"dash";
-                                if ([scriptNameString isEqualToString:@"node"])
-                                    scriptNameString = @"jsc";
-                                // If scriptNameString is a file that exists in PATH and has webAssembly signature, then insert "wasm script". Other cases?
-                                components[0] = scriptNameString;
-                                NSString* beforeCommand = beforeScriptCommandName(scriptNameString);
-                                if (beforeCommand != NULL) {
-                                    [components removeObjectAtIndex:0];
-                                    NSArray<NSString*> *newComponents = [beforeCommand componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-                                    [components insertObjects:newComponents atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, newComponents.count)]];
-                                }
-                                unsigned long numComponents = components.count;
-                                if (numComponents > 0) {
-                                    // 2) insert all arguments at beginning of argument list:
-                                    argc += numComponents;
-                                    argv = (char **)realloc(argv, sizeof(char*) * (argc + 1));
-                                    // Move everything numComponents step up
-                                    for (int i = argc; i >= numComponents; i--) { argv[i] = argv[i-numComponents]; }
-                                    // Change the location of the file (from "command" to "/actual/full/path/command"):
-                                    // This pointer existed before
-                                    argv[numComponents] = realloc(argv[numComponents], strlen(locationName.UTF8String) + 1);
-                                    strcpy(argv[numComponents], locationName.UTF8String);
-                                    // Copy all arguments without change (except the first):
-                                    for (int i = 0; i < numComponents; i++) {
-                                        argv[i] = strdup(components[i].UTF8String); // creates new pointers
-                                    }
-                                    break;
-                                }
-                            } else {
-                                // Detect WebAssembly file signature: '\0asm' (begins with 0, so not a string)
-                                if ((data.length >0) && (((char*)data.bytes)[0] == 0)) {
-                                    // fileContent = [[NSString alloc]initWithData:data encoding:NSASCIIStringEncoding];
-                                    NSRange signatureRange = NSMakeRange(1, 3);
-                                    firstLine = [fileContent substringWithRange:signatureRange];
-                                }
-                                if ([firstLine isEqualToString:@"asm"]) {
-                                    // WebAssembly file, identified by signature:
-                                    // Same code as above, but single command:
-                                    argc += 1;
-                                    argv = (char **)realloc(argv, sizeof(char*) * (argc + 1));
-                                    // Move everything numComponents step up
-                                    for (int i = argc; i >= 1; i--) { argv[i] = argv[i-1]; }
-                                    // Change the location of the file (from "command" to "/actual/full/path/command"):
-                                    // This pointer existed before
-                                    argv[1] = realloc(argv[1], strlen(locationName.UTF8String) + 1);
-                                    strcpy(argv[1], locationName.UTF8String);
-                                    // Copy all arguments without change (except the first):
-                                    argv[0] = strdup("wasm"); // creates new pointer
-                                    break;
-                                }
-                            }
-                        } else {
-                            cmdIsReal = false;
-                        }
-                    }
-                    if (cmdIsAFile) break; // else keep going through the path elements.
-                }
-            }
-            if (!cmdIsReal || (cmdIsAPath && !cmdIsAFile)) {
-                // argv[0] is a file that doesn't exist, or has size 0. Probably one of our commands.
-                // Replace with its name:
-                char newName[MAXPATHLEN];
-                // Keep the original command if the path is too long.
-                if (basename_r(argv[0], newName) != NULL) {
-                    char* resized = realloc(argv[0], strlen(newName) + 1);
-                    if (resized != NULL) {
-                        argv[0] = resized;
-                        strcpy(argv[0], newName);
-                    }
-                }
+            if (commandList == nil) initializeCommandList();
+            NSString *path = [NSString stringWithUTF8String:ios_getenv("PATH") ?: ""];
+            NSArray<NSString *> *prefix = ios_resolve_command(commandName, path, commandList);
+            if (prefix.count) {
+                // Replace argv[0], retaining every original argument and the NULL sentinel.
+                int extra = (int)prefix.count - 1;
+                argv = realloc(argv, (argc + extra + 1) * sizeof(*argv));
+                free(argv[0]);
+                memmove(argv + prefix.count, argv + 1, argc * sizeof(*argv));
+                for (NSUInteger i = 0; i < prefix.count; i++) argv[i] = strdup(prefix[i].UTF8String);
+                argc += extra;
             }
         }
         NSLog(@"After command parsing, stdout %x stderr %x \n", params->stdout,  params->stderr);
@@ -4146,12 +3457,15 @@ int ios_system(const char* inputCmd) {
                 // Using fresh threads avoids thread-local state accumulation issues
                 pthread_t cmd_thread;
 
+                free(originalCommand);
                 // Unlock mutex before creating command thread - setup is done,
                 // command execution should not block other commands
                 pthread_mutex_unlock(&ios_system_mutex);
 
+                retainWorkerCwd();
                 int thread_err = pthread_create(&cmd_thread, NULL, run_function, params);
                 if (thread_err != 0) {
+                    releaseCwd(NULL);
                     NSLog(@"[ios_system] ERROR: Failed to create thread for command: %d", thread_err);
                     // Match the early-return pattern: clear the -1 sentinel so any
                     // wrapping ios_fork/ios_waitpid caller doesn't spin forever.
@@ -4190,14 +3504,17 @@ int ios_system(const char* inputCmd) {
                     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
                 }
 
+                free(originalCommand);
                 // Unlock mutex before creating command thread - setup is done,
                 // command execution should not block other commands
                 pthread_mutex_unlock(&ios_system_mutex);
 
+                retainWorkerCwd();
                 int thread_err = pthread_create(&cmd_thread, &attr, run_function, params);
                 pthread_attr_destroy(&attr);
 
                 if (thread_err != 0) {
+                    releaseCwd(NULL);
                     NSLog(@"[ios_system] ERROR: Failed to create thread for piped/background command: %d", thread_err);
                     // Same as the sync branch: clear the -1 sentinel so any
                     // wrapping ios_fork/ios_waitpid caller doesn't spin forever.

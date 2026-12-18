@@ -576,7 +576,7 @@ traverse(int argc, char *argv[], int options)
 	int ch_options, error;
 
 	if ((ftsp =
-         fts_open(argv, options, f_nosort ? NULL : mastercmp)) == NULL) {
+         fts_open(argv, options | FTS_NOCHDIR, f_nosort ? NULL : mastercmp)) == NULL) {
 		err(1, "fts_open");
     }
 

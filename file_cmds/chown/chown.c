@@ -172,7 +172,7 @@ chown_main(int argc, char **argv)
 		a_gid(*argv);
 	}
 
-    if ((ftsp = fts_open(++argv, fts_options, 0)) == NULL) {
+    if ((ftsp = fts_open(++argv, fts_options | FTS_NOCHDIR, 0)) == NULL) {
         err(1, NULL);
     }
 

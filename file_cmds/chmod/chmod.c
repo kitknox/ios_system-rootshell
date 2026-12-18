@@ -365,7 +365,7 @@ apnoacl:
 #ifdef __APPLE__
 	}
 #endif /* __APPLE__*/
-    if ((ftsp = fts_open(++argv, fts_options, 0)) == NULL) {
+    if ((ftsp = fts_open(++argv, fts_options | FTS_NOCHDIR, 0)) == NULL) {
 		err(1, "fts_open");
     }
 	for (rval = 0; (p = fts_read(ftsp)) != NULL;) {

@@ -5,6 +5,7 @@
 
 #import <Foundation/Foundation.h>
 #include "ios_shell_parser.h"
+#include "ios_shell_words.h"
 #include "ios_system.h"
 #include "ios_buffered_pipe.h"
 #include <stdlib.h>
@@ -72,61 +73,13 @@ static char* find_matching_paren(const char* start) {
     if (start == NULL) return NULL;
 
     int depth = 1;
-    bool in_single_quote = false;
-    bool in_double_quote = false;
-    const char* ptr = start;
-
-    while (*ptr != '\0' && depth > 0) {
-        char ch = *ptr;
-
-        // Handle quotes
-        if (!in_single_quote && ch == '"') {
-            in_double_quote = !in_double_quote;
-        } else if (!in_double_quote && ch == '\'') {
-            in_single_quote = !in_single_quote;
-        }
-        // Handle parentheses (only outside quotes)
-        else if (!in_single_quote && !in_double_quote) {
-            if (ch == '(') {
-                depth++;
-            } else if (ch == ')') {
-                depth--;
-                if (depth == 0) {
-                    return (char*)ptr;
-                }
-            }
-        }
-
-        ptr++;
+    char quote = 0;
+    while (*start) {
+        char ch = *start;
+        if (!ios_shell_step(&start, &quote, NULL)) continue;
+        if (ch == '(') depth++;
+        if (ch == ')' && --depth == 0) return (char *)start - 1;
     }
-
-    return NULL;  // Unmatched
-}
-
-/**
- * Find next unquoted backtick
- */
-static char* find_backtick(const char* start) {
-    if (start == NULL) return NULL;
-
-    bool in_single_quote = false;
-    bool in_double_quote = false;
-    const char* ptr = start;
-
-    while (*ptr != '\0') {
-        char ch = *ptr;
-
-        if (!in_single_quote && ch == '"') {
-            in_double_quote = !in_double_quote;
-        } else if (!in_double_quote && ch == '\'') {
-            in_single_quote = !in_single_quote;
-        } else if (!in_single_quote && !in_double_quote && ch == '`') {
-            return (char*)ptr;
-        }
-
-        ptr++;
-    }
-
     return NULL;
 }
 
@@ -144,23 +97,19 @@ static char* string_replace_range(const char* original,
 
     size_t prefix_len = range_start - original;
     size_t suffix_len = strlen(range_end);
+    // Substitution results are data. Retain unquoted field splitting, but
+    // never rescan filenames in the output as new operators or substitutions.
     size_t replacement_len = replacement ? strlen(replacement) : 0;
-
-    size_t new_len = prefix_len + replacement_len + suffix_len + 1;
-    char* result = malloc(new_len);
-    if (result == NULL) return NULL;
-
-    // Copy prefix
+    char *result = malloc(prefix_len + 2 * replacement_len + suffix_len + 1);
+    if (!result) return NULL;
     memcpy(result, original, prefix_len);
-
-    // Copy replacement
-    if (replacement && replacement_len > 0) {
-        memcpy(result + prefix_len, replacement, replacement_len);
+    char *out = result + prefix_len;
+    for (size_t i = 0; i < replacement_len; i++) {
+        char c = replacement[i];
+        if (strchr("\\'\";&|<>$`()~*?[", c)) *out++ = '\\';
+        *out++ = c;
     }
-
-    // Copy suffix
-    strcpy(result + prefix_len + replacement_len, range_end);
-
+    strcpy(out, range_end);
     return result;
 }
 
@@ -336,10 +285,10 @@ char* ios_expand_substitutions(const char* input) {
 
     // Handle backtick syntax (cannot be nested)
     while (true) {
-        char* backtick1 = find_backtick(result);
+        char* backtick1 = ios_shell_find(result, "`");
         if (backtick1 == NULL) break;
 
-        char* backtick2 = find_backtick(backtick1 + 1);
+        char* backtick2 = ios_shell_find(backtick1 + 1, "`");
         if (backtick2 == NULL) {
             // Unmatched backtick
             NSLog(@"[ios_shell_parser] Unmatched backtick in: %s", input);

@@ -55,6 +55,12 @@ static void* command_thread_func(void* arg);
 static void invoke_callback_if_set(ios_command_t* cmd, int exit_code);
 static bool check_timeout(ios_command_t* cmd);
 
+// A command waiting for another session's cwd has no worker to signal yet.
+static __thread ios_command_t *pendingCommand;
+bool ios_async_should_stop(void) {
+    return pendingCommand && (atomic_load(&pendingCommand->kill_requested) || check_timeout(pendingCommand));
+}
+
 /**
  * Get default async options
  */
@@ -102,7 +108,9 @@ static void* command_thread_func(void* arg) {
     thread_stderr = cmd->error ? cmd->error : stderr;
 
     // Execute the command
+    pendingCommand = cmd;
     int result = ios_system(cmd->command);
+    pendingCommand = NULL;
 
     if (cmd->owns_session) {
         ios_closeSession(cmd->session);

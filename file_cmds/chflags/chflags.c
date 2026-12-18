@@ -149,7 +149,7 @@ chflags_main(int argc, char *argv[])
 		oct = 0;
 	}
 
-    if ((ftsp = fts_open(++argv, fts_options , 0)) == NULL) {
+    if ((ftsp = fts_open(++argv, fts_options | FTS_NOCHDIR, 0)) == NULL) {
 		err(1, NULL);
     }
 
