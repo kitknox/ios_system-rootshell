@@ -18,7 +18,8 @@ git submodule update --init --recursive
 
 ## Build all release frameworks
 
-Run the builder from the repository root:
+Run the builder from the repository root. It supplies JOE's ignored
+`joe/joe/autoconf.h` from the checked-in `xcfs/joe-autoconf.h` when needed:
 
 ```sh
 xcrun swift run --package-path xcfs build

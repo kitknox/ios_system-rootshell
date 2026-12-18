@@ -32,6 +32,15 @@ if args.count > 1 && args[1] != "all" {
 
 var checksums: [[String?]] = []
 
+// JOE's generated configuration is ignored by its source repository. Supply
+// the checked-in iOS configuration when building from a clean clone.
+if schemes.contains("joe") {
+    let config = "joe/joe/autoconf.h"
+    if !FileManager.default.fileExists(atPath: config) {
+        try FileManager.default.copyItem(atPath: "xcfs/joe-autoconf.h", toPath: config)
+    }
+}
+
 // First, do regular builds for visionOS platforms to populate DerivedData with dependencies
 // This is needed because archive builds use isolated build directories and can't find
 // framework dependencies that were archived separately
