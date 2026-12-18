@@ -166,7 +166,7 @@ split_spaces(const char *str, int *origind, int *origc, char ***origv)
 	static const char *nullarg = "";
 	const char *bq_src, *copystr, *src;
 	char *dest, **newargv, *newstr, **nextarg, **oldarg;
-	int addcount, bq_destlen, copychar, found_sep, in_arg, in_dq, in_sq;
+	int bq_destlen, copychar, found_sep, in_arg, in_dq, in_sq;
 
 	/*
 	 * Ignore leading space on the string, and then malloc enough room
@@ -185,11 +185,12 @@ split_spaces(const char *str, int *origind, int *origc, char ***origv)
 	 * array.
 	 */
 	newargv = malloc((*origc + (strlen(str) / 2) + 2) * sizeof(char *));
+	if (!newstr || !newargv)
+		err(1, "malloc");
 	nextarg = newargv;
 	*nextarg++ = **origv;
 
 	/* Come up with the new args by splitting up the given string. */
-	addcount = 0;
 	bq_destlen = in_arg = in_dq = in_sq = 0;
 	bq_src = NULL;
 	for (src = str, dest = newstr; *src != '\0'; src++) {
@@ -215,7 +216,7 @@ split_spaces(const char *str, int *origind, int *origc, char ***origv)
 				 */
 				copystr = nullarg;
 				in_dq = 1;
-				bq_destlen = dest - *(nextarg - 1);
+				bq_destlen = in_arg ? (int)(dest - *(nextarg - 1)) : 0;
 				bq_src = src;
 			}
 			break;
@@ -240,7 +241,7 @@ split_spaces(const char *str, int *origind, int *origc, char ***origv)
 				 */
 				copystr = nullarg;
 				in_sq = 1;
-				bq_destlen = dest - *(nextarg - 1);
+				bq_destlen = in_arg ? (int)(dest - *(nextarg - 1)) : 0;
 				bq_src = src;
 			}
 			break;
@@ -338,7 +339,6 @@ split_spaces(const char *str, int *origind, int *origc, char ***origv)
 			if (!in_arg) {
 				/* This is the first byte of a new argument */
 				*nextarg++ = dest;
-				addcount++;
 				in_arg = 1;
 			}
 			if (copychar)
@@ -361,7 +361,7 @@ str_done:
         errx(1, "No terminating quote for string: %.*s%s",
             bq_destlen, *(nextarg - 1), bq_src);
         }
-	if (env_verbosity > 1) {
+	if (env_verbosity > 1 && newargv[1]) {
 		fprintf(thread_stderr, "#env  split -S:\t'%s'\n", str);
 		oldarg = newargv + 1;
 		fprintf(thread_stderr, "#env      into:\t'%s'\n", *oldarg);
@@ -376,7 +376,7 @@ str_done:
 
 	/* Update optind/argc/argv in the calling routine */
 	*origind = 1;
-	*origc += addcount;
+	*origc = (int)(nextarg - newargv);
 	*origv = newargv;
 }
 

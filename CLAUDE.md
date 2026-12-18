@@ -172,7 +172,7 @@ if (ios_executable("joe")) {
 // Set custom I/O streams
 ios_setStreams(custom_stdin, custom_stdout, custom_stderr);
 
-// Restrict filesystem access (sandbox within sandbox)
+// Set a navigation root and check common opens. This cannot isolate untrusted code.
 NSString *miniRoot = [NSHomeDirectory()
     stringByAppendingPathComponent:@"Documents/sandbox"];
 ios_setMiniRoot(miniRoot);

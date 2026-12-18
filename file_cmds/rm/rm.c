@@ -212,8 +212,7 @@ rm_tree(argv)
 		switch (p->fts_info) {
 		case FTS_DNR:
 			if (!fflag || p->fts_errno != ENOENT) {
-                warnx("%s: %s",
-                    p->fts_path);
+                warnx("%s: %s", p->fts_path, strerror(p->fts_errno));
 				eval = 1;
 			}
 			continue;
@@ -227,8 +226,7 @@ rm_tree(argv)
 			if (!needstat)
 				break;
 			if (!fflag || p->fts_errno != ENOENT) {
-				warnx("%s: %s",
-                    p->fts_path);
+				warnx("%s: %s", p->fts_path, strerror(p->fts_errno));
 				eval = 1;
 			}
 			continue;

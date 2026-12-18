@@ -324,7 +324,7 @@ diffreg(char *file1, char *file2, int flags, int capsicum)
 				goto closem;
 			}
 		} else if (strcmp(file1, "-") == 0)
-			f1 = stdin;
+			f1 = thread_stdin;
 		else
 			f1 = fopen(file1, "r");
 	}
@@ -345,7 +345,7 @@ diffreg(char *file1, char *file2, int flags, int capsicum)
 				goto closem;
 			}
 		} else if (strcmp(file2, "-") == 0)
-			f2 = stdin;
+			f2 = thread_stdin;
 		else
 			f2 = fopen(file2, "r");
 	}
@@ -504,9 +504,9 @@ closem:
 		if (rval == D_SAME)
 			rval = D_DIFFER;
 	}
-	if (f1 != NULL)
+	if (f1 != NULL && f1 != thread_stdin)
 		fclose(f1);
-	if (f2 != NULL)
+	if (f2 != NULL && f2 != thread_stdin)
 		fclose(f2);
 
 	return (rval);
@@ -547,9 +547,9 @@ opentemp(const char *f)
 	ssize_t nread;
 	int ifd, ofd;
 
-	if (strcmp(f, "-") == 0)
-		ifd = STDIN_FILENO;
-	else if ((ifd = open(f, O_RDONLY, 0644)) < 0)
+	/* The copy loop owns ifd on every path, including stdin. */
+	ifd = strcmp(f, "-") == 0 ? dup(fileno(thread_stdin)) : open(f, O_RDONLY);
+	if (ifd < 0)
 		return (NULL);
 
 	(void)strlcpy(tempfile, _PATH_TMP "/diff.XXXXXXXX", sizeof(tempfile));

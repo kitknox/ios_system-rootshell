@@ -154,12 +154,16 @@ void envinit(char **envp)	/* set up ENVIRON variable */
 			continue;
 		if( p == *envp ) /* no left hand side name in env string */
 			continue;
-		*p++ = 0;	/* split into two strings at = */
+		/* Published session entries can be shared with another command. */
+		char *name = strndup(*envp, p - *envp);
+		if (!name)
+			FATAL("out of memory reading ENVIRON");
+		p++;
 		if (is_number(p))
-			setsymtab(*envp, p, atof(p), STR|NUM, ENVtab);
+			setsymtab(name, p, atof(p), STR|NUM, ENVtab);
 		else
-			setsymtab(*envp, p, 0.0, STR, ENVtab);
-		p[-1] = '=';	/* restore in case env is passed down to a shell */
+			setsymtab(name, p, 0.0, STR, ENVtab);
+		free(name);
 	}
 }
 

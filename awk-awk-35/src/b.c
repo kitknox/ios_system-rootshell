@@ -38,6 +38,12 @@ THIS SOFTWARE.
 #include "ios_error.h"
 
 #define MAXLIN 22
+/* This parser expands counted repetitions and recursively walks the tree.
+ * Bound both the expanded text and the number of recursive operations. */
+#define MAX_RE_BYTES (1024 * 1024)
+#define MAX_RE_TOKENS 2048
+static __thread unsigned re_tokens;
+static __thread unsigned parens;
 
 #define type(v)		(v)->nobj	/* badly overloaded here */
 #define info(v)		(v)->ntype	/* badly overloaded here */
@@ -105,7 +111,8 @@ resizesetvec(const char *f)
 	else
 		maxsetvec *= 4;
 	setvec = realloc(setvec, maxsetvec * sizeof(*setvec));
-	tmpset = realloc(tmpset, maxsetvec * sizeof(*tmpset));
+	/* tmpset[0] is the count, followed by up to maxsetvec positions. */
+	tmpset = realloc(tmpset, (maxsetvec + 1) * sizeof(*tmpset));
 	if (setvec == NULL || tmpset == NULL)
 		overflo(f);
 }
@@ -487,6 +494,8 @@ wchar_t *cclenter(const wchar_t *wcs)	/* add a character class */
 				wc2 = *wcp++;
 				if (wc2 == '\\')
 					wc2 = wcquoted(&wcp);
+				if (wc2 > wc && (size_t)(wc2 - wc) + (bp - buf) > MAX_RE_BYTES)
+					overflo(__func__);
 				if (wc > wc2) {   /* empty; ignore */
 					bp--; /* erase starting character */
 					i--;
@@ -884,6 +893,10 @@ Node *reparse(const char *p)	/* parses regular expression pointed to by p */
 	Node *np;
 
 	DPRINTF("reparse <%s>\n", p);
+	if (strlen(p) > MAX_RE_BYTES)
+		overflo(__func__);
+	lastatom = NULL;
+	parens = re_tokens = 0;
 	lastre = prestr = (const uschar *) p;	/* prestr points to string to be parsed */
 	rtok = relex();
 	/* GNU compatibility: an empty regexp matches anything */
@@ -949,8 +962,9 @@ Node *primary(void)
 		savelastatom = starttok - basestr; /* Retain over recursion */
 		rtok = relex();
 		if (rtok == ')') {	/* special pleading for () */
+			lastatom = basestr + savelastatom;
 			rtok = relex();
-			return unary(op2(CCL, NIL, (Node *) tostring("")));
+			return unary(op2(EMPTYRE, NIL, NIL));
 		}
 		np = regexp();
 		if (rtok == ')') {
@@ -1029,21 +1043,24 @@ replace_repeat(const uschar *reptok, int reptoklen, const uschar *atom,
 	int n_q_reps = secondnum-firstnum;	/* m>n, so reduce until {1,m-n} left  */
 	int prefix_length = reptok - basestr;	/* prefix includes first rep	*/
 	int suffix_length = strlen((const char *) reptok) - reptoklen;	/* string after rep specifier	*/
-	int size = prefix_length +  suffix_length;
+	/* The operands are bounded but their product may exceed INT_MAX. */
+	size_t size = (size_t)prefix_length + suffix_length;
 
+	if (atomlen <= 0 || atomlen > prefix_length)
+		overflo(__func__);
 	if (firstnum > 1) {	/* add room for reps 2 through firstnum */
-		size += atomlen*(firstnum-1);
+		size += (size_t)atomlen * (firstnum - 1);
 	}
 
 	/* Adjust size of buffer for special cases */
 	if (special_case == REPEAT_PLUS_APPENDED) {
 		size++;		/* for the final + */
 	} else if (special_case == REPEAT_WITH_Q) {
-		size += init_q + (atomlen+1)* n_q_reps;
+		size += init_q + (size_t)(atomlen + 1) * (n_q_reps - init_q);
 	} else if (special_case == REPEAT_ZERO) {
-		size += 2;	/* just a null ERE: () */
+		size = size - atomlen + 2;	/* just a null ERE: () */
 	}
-	if ((buf = malloc(size + 1)) == NULL)
+	if (size > MAX_RE_BYTES || (buf = malloc(size + 1)) == NULL)
 		FATAL("out of space in reg expr %.10s..", lastre);
 	if (replogfile) {
 		fprintf(replogfile, "re before: len=%zd,%s\n"
@@ -1053,15 +1070,16 @@ replace_repeat(const uschar *reptok, int reptoklen, const uschar *atom,
 		fprintf(replogfile, "re prefix_length=%d,atomlen=%d\n",
 				prefix_length,atomlen);
 /*
-		fprintf(replogfile, " new buf size: %d, atom=%s, atomlen=%d\n",
+		fprintf(replogfile, " new buf size: %zu, atom=%s, atomlen=%d\n",
 				size, atom, atomlen);
 */
 		fflush(replogfile);
 	}
-	memcpy(buf, basestr, prefix_length);	/* copy prefix	*/
-	j = prefix_length;
+	/* A zero repeat removes the atom. The new allocation can be
+	 * shorter than the original prefix, so never copy the removed bytes. */
+	j = special_case == REPEAT_ZERO ? prefix_length - atomlen : prefix_length;
+	memcpy(buf, basestr, j);
 	if (special_case == REPEAT_ZERO) {
-		j -= atomlen;
 		buf[j++] = '(';
 		buf[j++] = ')';
 	}
@@ -1081,11 +1099,7 @@ replace_repeat(const uschar *reptok, int reptoklen, const uschar *atom,
 		}
 	}
 	memcpy(&buf[j], reptok+reptoklen, suffix_length);
-	if (special_case == REPEAT_ZERO) {
-		buf[j+suffix_length] = '\0';
-	} else {
-		buf[size] = '\0';
-	}
+	buf[j + suffix_length] = '\0';
 	if (replogfile) {
 		fprintf(replogfile, "re after : len=%zd,%s\n",strlen((char*)buf),buf);
 		fflush(replogfile);
@@ -1096,10 +1110,12 @@ replace_repeat(const uschar *reptok, int reptoklen, const uschar *atom,
 			xfree(basestr);
 	}
 	basestr = buf;
-	prestr  = buf + prefix_length;
+	lastatom = buf + (prefix_length - atomlen);
 	if (special_case == REPEAT_ZERO) {
-		prestr  -= atomlen;
+		prestr = lastatom;
 		ret++;
+	} else {
+		prestr = buf + prefix_length;
 	}
 	return ret;
 }
@@ -1172,7 +1188,7 @@ static wchar_t wcadvance(int *outlen, const uschar **sp, int max) {
 }
 
 static int cclex(void) {
-	int i, len;
+	int i;
 	wchar_t wc;
 	static __thread wchar_t *buf = NULL;
 	static __thread int bufc = 100;
@@ -1189,12 +1205,11 @@ static int cclex(void) {
 		prestr++;
 	}
 
-	/* start with a buffer that can hold 2x length of prestr in wchar_ts */
-	int n = 2 * strlen((const char *) prestr)+1;
-	if (!wcadjbuf(&buf, &bufc, n, n, &bp, "relex1"))
-		FATAL("out of space for reg expr %.10s...", lastre);
-
-	for (; ; ) {
+	/* Grow before every write, including ordinary characters after an
+	 * expanded class. A backslash escape needs two slots plus a terminator. */
+	for (;;) {
+		if (!wcadjbuf(&buf, &bufc, bp-buf+3, 100, &bp, "relex1"))
+			overflo(__func__);
 		wc = wcadvance(NULL, &prestr, MB_CUR_MAX);
 		DPRINTF("loop wc: '%c'\n", wc);
 
@@ -1214,10 +1229,11 @@ static int cclex(void) {
 			int ccnamec = 64;
 			char *ccname = malloc(ccnamec);
 			char *ccnamep = ccname;
+			if (!ccname) overflo(__func__);
 
 			/* Read in the character class name */
 			while (*prestr) {
-				if (!adjbuf(&ccname, &ccnamec, ccnamep-ccname+1, 32, &ccnamep, "relex2"))
+				if (!adjbuf(&ccname, &ccnamec, ccnamep-ccname+2, 32, &ccnamep, "relex2"))
 					FATAL("out of space for reg expr %.10s...", lastre);
 
 				*ccnamep++ = *prestr++;
@@ -1240,24 +1256,23 @@ static int cclex(void) {
 				 * program to track each string's length.
 				 */
 				for (i = 1; i <= UCHAR_MAX; i++) {
-					if (!wcadjbuf(&buf, &bufc, bp-buf+2, 100, &bp, "relex2"))
+					if (!wcadjbuf(&buf, &bufc, bp-buf+3, 100, &bp, "relex2"))
 						FATAL("out of space for reg expr %.10s...", lastre);
 
 					if (iswctype((wchar_t)i, wc_type)) {
 						/* escape backslash */
 						if (i == L'\\') {
 							*bp++ = (wchar_t)i;
-							n++;
 						}
 
 						*bp++ = (wchar_t)i;
-						n++;
 					}
 				}
 			} else {
 				WARNING("unknown character class: %s", ccname);
 				*bp++ = wc;
 			}
+			free(ccname);
 		} else if (wc == '[' && *prestr == '.') {
 			wchar_t collate_char;
 			prestr++;
@@ -1301,7 +1316,7 @@ static int cclex(void) {
 				/* Lookup all ISO wide characters (0 -> 255) for primary weights */
 				/* FUTURE: like ranges (a-z) we should just store collate_elem and perform lookups in member() */
 				for (wc2 = 1; wc2 < UCHAR_MAX; wc2++) {
-					if (!wcadjbuf(&buf, &bufc, bp-buf+1, 100, &bp, "relex2"))
+					if (!wcadjbuf(&buf, &bufc, bp-buf+3, 100, &bp, "relex2"))
 						FATAL("out of space for reg expr %.10s...", lastre);
 
 					len = 1;
@@ -1312,11 +1327,9 @@ static int cclex(void) {
 						DPRINTF("                -> Primary weights match @ %p\n", bp);
 						if (wc2 == L'\\') {
 							*bp++ = wc2;
-							n++;
 						}
 
 						*bp++ = wc2;
-						n++;
 					}
 				}
 			}
@@ -1331,6 +1344,7 @@ static int cclex(void) {
 		} else if (wc == L']') {
 			*bp++ = L'\0';
 			rlxwcs = wcsdup(buf);
+			if (!rlxwcs) overflo(__func__);
 			if (replogfile) {
 				fprintf(replogfile,
 				"detecting []: cflag=%d, len=%zd,%ls\n",
@@ -1358,13 +1372,14 @@ int relex(void)		/* lexical analyzer for reparse */
 	int num, m;
 	bool commafound, digitfound;
 	const uschar *startreptok;
-	static __thread int parens = 0;
 
 rescan:
+	if (++re_tokens > MAX_RE_TOKENS)
+		overflo(__func__);
 	starttok = prestr;
 
 	switch (c = *prestr++) {
-	case '|': return OR;
+	case '|': lastatom = NULL; return OR;
 	case '*': return STAR;
 	case '+': return PLUS;
 	case '?': return QUEST;
@@ -1372,9 +1387,11 @@ rescan:
 	case '\0': prestr--; return '\0';
 	case '^':
 	case '$':
+		lastatom = NULL;
 		return c;
 	case '(':
-		parens++;
+		lastatom = NULL;
+		if (++parens > 256) overflo(__func__);
 		return c;
 	case ')':
 		if (parens) {
@@ -1400,7 +1417,9 @@ rescan:
 	case '[':
 		return cclex();
 	case '{':
-		if (isdigit(*(prestr))) {
+		if (isdigit(*prestr)) {
+			if (!lastatom || starttok <= lastatom)
+				FATAL("missing operand for repetition in %.20s", lastre);
 			num = 0;	/* Process as a repetition */
 			n = -1; m = -1;
 			commafound = false;
@@ -1452,7 +1471,9 @@ rescan:
 				FATAL("nonterminated character class %.20s",
 					lastre);
 			} else if (isdigit(c)) {
-				num = 10 * num + c - '0';
+				if (num > (MAX_RE_TOKENS - (c - '0')) / 10)
+					overflo(__func__);
+				num = 10 * num + (c - '0');
 				digitfound = true;
 			} else if (c == ',') {
 				if (commafound)

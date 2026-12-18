@@ -228,7 +228,12 @@ rlines(fp, off, sbp)
 
 	// +1 because we capture line ends and we want off line _starts_,
 	// +1 because the first line might be partial when try_at != 0
-	off_t search_for = off +2;
+	if (off < 0 || off > (off_t)(SIZE_MAX / sizeof(off_t)) - 2)
+		errx(1, "invalid line count");
+	/* Each line needs at least one byte. Avoid oversized allocations. */
+	if (off > sbp->st_size)
+		off = sbp->st_size;
+	off_t search_for = off + 2;
 	off_t try_at = sbp->st_size;
 	off_t last_try = sbp->st_size;
 	off_t found_this_pass = 0;
@@ -273,7 +278,7 @@ rlines(fp, off, sbp)
 			goto done;
 		}
 
-		char ch;
+		int ch;
 		while(EOF != (ch = getc_unlocked(fp))) {
 			if (ch == '\n') {
 				found_at[found_this_pass++ % search_for] = ftello(fp);
@@ -290,9 +295,9 @@ rlines(fp, off, sbp)
 
 		if (found_this_pass >= search_for || try_at == 0) {
 			off_t min = found_at[0];
-			int min_i = 0;
-			int i;
-			int lim = (found_this_pass < search_for) ? found_this_pass : search_for;
+			off_t min_i = 0;
+			off_t i;
+			off_t lim = (found_this_pass < search_for) ? found_this_pass : search_for;
 			for(i = 1; i < lim; i++) {
 				if (found_at[i] < min) {
 					min = found_at[i];

@@ -200,14 +200,11 @@ redirect:
 			case 'P':
 				if (pd)
 					break;
-				if (psl != 0 &&
-				    (p = memchr(ps, '\n', psl)) != NULL) {
-					oldpsl = psl;
+				oldpsl = psl;
+				if (psl && (p = memchr(ps, '\n', psl)) != NULL)
 					psl = p - ps;
-				}
 				OUT(ps)
-				if (p != NULL)
-					psl = oldpsl;
+				psl = oldpsl;
 				break;
 			case 'q':
 				if (!sed_nflag && !pd)

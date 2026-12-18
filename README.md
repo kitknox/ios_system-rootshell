@@ -123,7 +123,7 @@ The simplest way to integrate `ios_system` into your app is to just replace all 
 - `NSString* commandsAsString()` same, but with a `NSString*`. 
 - `NSString* getoptString(NSString* command)` returns a string containing all accepted flags for a given command ("dfiPRrvW" for "rm", for example). Letters are followed by ":" if the flag cannot be combined with others. 
 - `NSString* operatesOn(NSString* command)` tells you what this command expects as arguments, so you can auto-complete accordingly. Return values are "file", "directory" or "no". For example, "cd" returns "directory". 
-- `int ios_setMiniRoot(NSString* mRoot)` lets you set the sandbox directory, so users are not exposed to files outside the sandbox. The argument is the path to a directory. It will not be possible to `cd` to directories above this one. Returns 1 if succesful, 0 if not. 
+- `int ios_setMiniRoot(NSString* mRoot)` sets a navigation root and returns 1 on success or 0 on failure. The shell checks directory changes, redirections and the open/fopen wrappers used by ported commands against resolved path components. Bookmarked directories are additional allowed roots. This is a convenience feature. It cannot confine untrusted commands. Direct system calls, other filesystem APIs, linked libraries and concurrent path changes can bypass these checks. Use OS isolation when access limits must be enforced.
 - `FILE* ios_popen(const char* inputCmd, const char* type)` opens a pipe between the current command and `inputCmd`. (drop-in replacement for `popen`). 
 
 ### More advance control: 

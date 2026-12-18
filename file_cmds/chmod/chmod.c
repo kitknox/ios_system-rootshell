@@ -296,26 +296,29 @@ apnoacl:
 		change_mode = chmod;
 #ifdef __APPLE__
 	if (acloptflags & ACL_FROM_STDIN) {
-		ssize_t readval = 0;
 		size_t readtotal = 0;
-		
-		mode = (char *) malloc(MAX_ACL_TEXT_SIZE);
-		
-        if (mode == NULL) {
+		mode = malloc(MAX_ACL_TEXT_SIZE + 1);
+		if (!mode)
 			err(1, "Unable to allocate mode string");
-        }
-		/* Read the ACEs from STDIN */
-		do {
-			readtotal += readval;
-			readval = read(fileno(thread_stdin), mode + readtotal, 
-				       MAX_ACL_TEXT_SIZE);
-		} while ((readval > 0) && (readtotal <= MAX_ACL_TEXT_SIZE));
-			
-        if (0 == readtotal) {
-			errx(1, "-E specified, but read from STDIN failed");
-        }
-		else
-			mode[readtotal - 1] = '\0';
+		/* Reserve one byte to detect oversize input even after a short read. */
+		for (;;) {
+			ssize_t n = read(fileno(thread_stdin), mode + readtotal,
+			    MAX_ACL_TEXT_SIZE + 1 - readtotal);
+			if (n < 0)
+				err(1, "reading ACL");
+			if (!n)
+				break;
+			readtotal += n;
+			if (readtotal > MAX_ACL_TEXT_SIZE)
+				errx(1, "ACL text too long");
+		}
+		if (!readtotal)
+			errx(1, "empty ACL");
+		if (mode[readtotal - 1] == '\n')
+			readtotal--;
+		if (readtotal >= MAX_ACL_TEXT_SIZE || memchr(mode, '\0', readtotal))
+			errx(1, "invalid ACL text");
+		mode[readtotal] = '\0';
 		--argv;
 	}
 	else

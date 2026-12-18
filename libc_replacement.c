@@ -22,6 +22,10 @@
 
 #include "ios_error.h"
 #include "ios_env_manager.h"
+#undef open
+#undef fopen
+#undef close
+#undef fclose
 #undef write
 #undef read
 #undef select
@@ -658,10 +662,6 @@ int ios_putw(int w, FILE *stream) {
 // You will still need to edit your code to make sure you go through both branches.
 #define IOS_MAX_THREADS 128
 static pthread_t thread_ids[IOS_MAX_THREADS];
-static int numVariablesSet[IOS_MAX_THREADS];
-static char** environment[IOS_MAX_THREADS];
-static char** copyEnvironment[IOS_MAX_THREADS];
-
 static int previousPid[IOS_MAX_THREADS];
 
 static int pid_overflow = 0;
@@ -672,14 +672,7 @@ _Atomic(int) cleanup_counter = 0;
 static pid_t last_allocated_pid = 0;
 
 
-void makeGlobal(void) {
-    copyEnvironment[current_pid] = environment[current_pid];
-    environment[current_pid] = NULL; // makes it really global
-}
-void makeLocal(void) {
-    environment[current_pid] = copyEnvironment[current_pid];
-    copyEnvironment[current_pid] = NULL;
-}
+
 
 inline pthread_t ios_getThreadId(pid_t pid) {
     // return ios_getLastThreadId(); // previous behaviour
@@ -718,16 +711,12 @@ void storeEnvironment(char* envp[]);
 static inline const pid_t ios_nextAvailablePid(void) {
     while (cleanup_counter > 0) { } // Don't start a command while another is ending.
     pthread_mutex_lock(&pid_mtx);
-    char** currentEnvironment = environmentVariables(current_pid);
     int previousPidId = current_pid;
     if (!pid_overflow && (last_allocated_pid < IOS_MAX_THREADS - 1)
         && (thread_ids[last_allocated_pid+1] == 0)) {
         current_pid = last_allocated_pid + 1;
         last_allocated_pid = current_pid;
         thread_ids[current_pid] = -1; // Not yet started
-        numVariablesSet[current_pid] = 0;
-        environment[current_pid] = NULL;
-        storeEnvironment(currentEnvironment); // duplicate the environment variables
         previousPid[current_pid] = previousPidId;
         pthread_mutex_unlock(&pid_mtx);
         return current_pid;
@@ -745,9 +734,6 @@ static inline const pid_t ios_nextAvailablePid(void) {
         pthread_t thread_pid = ios_getThreadId(current_pid);
         if (thread_pid == 0) { // We found a not-active pid
             thread_ids[current_pid] = -1; // Not yet started
-            numVariablesSet[current_pid] = 0;
-            environment[current_pid] = NULL;
-            storeEnvironment(currentEnvironment); // duplicate the environment variables
             previousPid[current_pid] = previousPidId;
             pthread_mutex_unlock(&pid_mtx);
             return current_pid;
@@ -802,220 +788,54 @@ char* libc_getenv(const char* variableName) {
 }
 
 extern void set_session_errno(int n);
-int ios_setenv_pid(const char* variableName, const char* value, int overwrite, int pid) {
-    if (environment[pid] != NULL) {
-        if (variableName == NULL) {
-            set_session_errno(EINVAL);
-            return -1;
-        }
-        if (strlen(variableName) == 0) {
-            set_session_errno(EINVAL);
-            return -1;
-        }
-        char* position = strchr(variableName,'=');
-        if (position != NULL) {
-            set_session_errno(EINVAL);
-            return -1;
-        }
-        char** envp = environment[pid];
-        unsigned long varNameLen = strlen(variableName);
-        for (int i = 0; i < numVariablesSet[pid]; i++) {
-            if (envp[i] == NULL) { continue; }
-            if (strncmp(variableName, envp[i], varNameLen) == 0) {
-                if (strlen(envp[i]) > varNameLen) {
-                    if (envp[i][varNameLen] == '=') {
-                        // This variable is defined in the current environment:
-                        if (overwrite == 0) { return 0; }
-                        envp[i] = realloc(envp[i], strlen(variableName) + strlen(value) + 2);
-                        sprintf(envp[i], "%s=%s", variableName, value);
-                        return 0;
-                    }
-                }
-            }
-        }
-        // Not found so far, add it to the list:
-        int pos = numVariablesSet[pid];
-        environment[pid] = realloc(envp, (numVariablesSet[pid] + 2) * sizeof(char*));
-        environment[pid][pos] = malloc(strlen(variableName) + strlen(value) + 2);
-        environment[pid][pos + 1] = NULL;
-        sprintf(environment[pid][pos], "%s=%s", variableName, value);
-        numVariablesSet[pid] += 1;
-        return 0;
-    } else {
-        return setenv(variableName, value, overwrite);
+int ios_setenv(const char *name, const char *value, int overwrite) {
+    return ios_env_setenv(name, value, overwrite);
+}
+
+int ios_unsetenv(const char *name) {
+    return ios_env_unsetenv(name);
+}
+
+int ios_putenv(char *string) {
+    const char *separator = string ? strchr(string, '=') : NULL;
+    if (!separator || separator == string) {
+        errno = EINVAL;
+        return -1;
     }
+    char *name = strndup(string, separator - string);
+    if (!name) return -1;
+    int result = ios_setenv(name, separator + 1, 1);
+    free(name);
+    return result;
 }
 
-int ios_setenv_parent(const char* variableName, const char* value, int overwrite) {
-    return ios_setenv_pid(variableName, value, overwrite, previousPid[current_pid]);
+// The simulated pid is for wait/kill only. A worker inherits its environment
+// explicitly, even when a command is invoked without ios_fork().
+void storeEnvironment(char *envp[]) {
+    ios_env_replace(envp);
 }
 
-int ios_setenv(const char* variableName, const char* value, int overwrite) {
-    // Use new thread-safe per-thread environment manager
-    return ios_env_setenv(variableName, value, overwrite);
-}
-
-int ios_putenv(char* string) {
-    if (environment[current_pid] != NULL) {
-        unsigned length;
-        char     *temp;
-
-        /*  Find the length of the "NAME="  */
-        temp = strchr(string,'=');
-        if ( temp == 0 ) {
-            set_session_errno(EINVAL);
-            return( -1 );
-        }
-        length = (unsigned) (temp - string + 1);
-
-        /*  Scan through the environment looking for "NAME="  */
-        char** envp = environment[current_pid];
-
-        for (int i = 0; i < numVariablesSet[current_pid]; i++) {
-            if (envp[i] == NULL) { continue; }
-            if ( strncmp( string, envp[i], length ) == 0 ) {
-                // Found it. Copy in place.
-                envp[i] = realloc(envp[i], strlen(string) + 1);
-                memcpy(envp[i], string, strlen(string) + 1);
-                return 0;
-            }
-        }
-        // Not found so far, add it to the list:
-        int pos = numVariablesSet[current_pid];
-        environment[current_pid] = realloc(envp, (numVariablesSet[current_pid] + 2) * sizeof(char*));
-        environment[current_pid][pos] = malloc(strlen(string) + 1);
-        environment[current_pid][pos + 1] = NULL;
-        memcpy(environment[current_pid][pos], string, strlen(string) + 1);
-        numVariablesSet[current_pid] += 1;
-        return 0;
-    } else {
-        return putenv(string);
-    }
-}
-
-int ios_unsetenv_pid(const char* variableName, int pid) {
-    // Someone calls unsetenv once the process has been terminated.
-    // Best thing to do is erase the environment and return
-    if (environment[pid] != NULL) {
-        if (variableName == NULL) {
-            set_session_errno(EINVAL);
-            return -1;
-        }
-        if (strlen(variableName) == 0) {
-            set_session_errno(EINVAL);
-            return -1;
-        }
-        char* position = strchr(variableName,'=');
-        if (position != NULL) {
-            set_session_errno(EINVAL);
-            return -1;
-        }
-        char** envp = environment[pid];
-        unsigned long varNameLen = strlen(variableName);
-        for (int i = 0; i < numVariablesSet[pid]; i++) {
-            if (envp[i] == NULL) { continue; }
-            if (strncmp(variableName, envp[i], varNameLen) == 0) {
-                if (strlen(envp[i]) > varNameLen) {
-                    if (envp[i][varNameLen] == '=') {
-                        // This variable is defined in the current environment:
-                        free(envp[i]);
-                        envp[i] = NULL;
-                        if (i < numVariablesSet[pid] - 1) {
-                            for (int j = i; j < numVariablesSet[pid] - 1; j++) {
-                                envp[j] = envp[j+1];
-                            }
-                            envp[numVariablesSet[pid] - 1] = NULL;
-                        }
-                        numVariablesSet[pid] -= 1;
-                        environment[pid] = realloc(envp, (numVariablesSet[pid] + 1) * sizeof(char*));
-                        return 0;
-                    }
-                }
-            }
-        }
-        /*
-         for (int i = 0; i < numVariablesSet[pid]; i++) {
-         char* position = strstr(envp[i],"=");
-         if (strncmp(variableName, envp[i], position - envp[i]) == 0) {
-         }
-         } */
-        // Not found:
-        return 0;
-    } else {
-        return unsetenv(variableName);
-    }
-}
-
-int ios_unsetenv_parent(const char* variableName) {
-    return ios_unsetenv_pid(variableName, previousPid[current_pid]);
-}
-
-int ios_unsetenv(const char* variableName) {
-    // Use new thread-safe per-thread environment manager
-    return ios_env_unsetenv(variableName);
-}
-
-
-// store environment variables (called from execve)
-// Copy the entire environment:
-extern char** environ;
-void resetEnvironment(pid_t pid);
-void storeEnvironment(char* envp[]) {
-    if (environment[current_pid] != NULL) {
-        // We already allocated one environment. Let's clean it:
-        resetEnvironment(current_pid);
-    }
-    int i = 0;
-    while (envp[i] != NULL) {
-        i++;
-    }
-    numVariablesSet[current_pid] = i;
-    environment[current_pid] = malloc((numVariablesSet[current_pid] + 1) * sizeof(char*));
-    for (int i = 0; i < numVariablesSet[current_pid]; i++) {
-        if (envp[i] != NULL)
-            environment[current_pid][i] = strdup(envp[i]);
-        else
-            environment[current_pid][i] = NULL;
-    }
-    // Keep NULL-termination:
-    environment[current_pid][numVariablesSet[current_pid]] = NULL;
-}
-
-// when the command is terminated, release the environment variables that were added.
-void resetEnvironment(pid_t pid) {
-    if (environment[pid] != NULL) {
-        // Free the variables allocated:
-        for (int i = 0; i < numVariablesSet[pid]; i++) {
-            if (environment[pid][i] == NULL) { continue; }
-            free(environment[pid][i]);
-            environment[pid][i] = NULL;
-        }
-        free(environment[pid]);
-        environment[pid] = NULL;
-        numVariablesSet[pid] = 0;
-    }
-}
-
-// Used by "env -i": clear all environment variables, but don't clear the environment itself
 void clearEnvironment(pid_t pid) {
-    if (environment[pid] != NULL) {
-        // Free the variables allocated:
-        for (int i = 0; i < numVariablesSet[pid]; i++) {
-            if (environment[pid][i] == NULL) { continue; }
-            free(environment[pid][i]);
-            environment[pid][i] = NULL;
-        }
-        numVariablesSet[pid] = 0;
-    }
+    if (ios_env_replace(NULL) < 0) ios_exit(1);
 }
 
+char **environmentVariables(pid_t pid) {
+    return ios_env_get_environ();
+}
 
-char** environmentVariables(pid_t pid) {
-    if (environment[pid] != NULL) {
-        return environment[pid];
-    } else {
-        return environ;
-    }
+int ios_command_close(int fd) {
+    if (fd >= 0 && (fd <= STDERR_FILENO ||
+        (thread_stdin && fd == fileno(thread_stdin)) ||
+        (thread_stdout && fd == fileno(thread_stdout)) ||
+        (thread_stderr && fd == fileno(thread_stderr)))) return 0;
+    return close(fd);
+}
+
+int ios_command_fclose(FILE *stream) {
+    if (stream == stdin || stream == stdout || stream == stderr ||
+        stream == thread_stdin || stream == thread_stdout || stream == thread_stderr)
+        return 0;
+    return fclose(stream);
 }
 
 void ios_releaseThread(pthread_t thread) {

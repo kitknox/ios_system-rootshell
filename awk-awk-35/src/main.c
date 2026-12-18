@@ -104,40 +104,6 @@ static void initializeVariables() {
     if (fldtab) { free(fldtab); fldtab = NULL; }
 }
 
-static noreturn void fpecatch(int n
-#ifdef SA_SIGINFO
-	, siginfo_t *si, void *uc
-#endif
-)
-{
-#ifdef SA_SIGINFO
-	static const char *emsg[] = {
-		[0] = "Unknown error",
-		[FPE_INTDIV] = "Integer divide by zero",
-		[FPE_INTOVF] = "Integer overflow",
-		[FPE_FLTDIV] = "Floating point divide by zero",
-		[FPE_FLTOVF] = "Floating point overflow",
-		[FPE_FLTUND] = "Floating point underflow",
-		[FPE_FLTRES] = "Floating point inexact result",
-		[FPE_FLTINV] = "Invalid Floating point operation",
-		[FPE_FLTSUB] = "Subscript out of range",
-	};
-#endif
-	FATAL("floating point exception"
-#ifdef SA_SIGINFO
-		": %s", (size_t)si->si_code < sizeof(emsg) / sizeof(emsg[0]) &&
-		emsg[si->si_code] ? emsg[si->si_code] : emsg[0]
-#endif
-	    );
-}
-
-/* Can this work with recursive calls?  I don't think so.
-void segvcatch(int n)
-{
-	FATAL("segfault.  Do you have an unbounded recursive call?", n);
-}
-*/
-
 static const char *
 setfs(char *p)
 {
@@ -180,19 +146,6 @@ int awk_main(int argc, char *argv[])
 		exit(1);
 	}
 	Unix2003_compat = COMPAT_MODE("bin/awk", "unix2003");
-#ifdef SA_SIGINFO
-	{
-		struct sigaction sa;
-		sa.sa_sigaction = fpecatch;
-		sa.sa_flags = SA_SIGINFO;
-		sigemptyset(&sa.sa_mask);
-		(void)sigaction(SIGFPE, &sa, NULL);
-	}
-#else
-	(void)signal(SIGFPE, fpecatch);
-#endif
-	/*signal(SIGSEGV, segvcatch); experiment */
-
 	/* Set and keep track of the random seed */
 	srand_seed = 1;
 	srandom((unsigned long) srand_seed);

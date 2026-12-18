@@ -1,6 +1,10 @@
 #import <ios_system/ios_system.h>
 #include <assert.h>
 #include <signal.h>
+#include <locale.h>
+#include <fcntl.h>
+#include <sys/utsname.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static const char A, B;
@@ -53,6 +57,189 @@ static void expect(NSString *cmd, NSString *expected) {
                 cmd.UTF8String, actual.length, expected.length, actual.UTF8String);
         _Exit(1);
     }
+}
+
+static void dispatchTests(void) {
+    put(@"data", @"x\n");
+    NSMutableString *pipeline = [@"echo x" mutableCopy];
+    for (int i = 1; i < 32; i++) [pipeline appendString:@" | cat"];
+    expect(pipeline, @"x\n");
+    [pipeline insertString:@"echo no > marker | " atIndex:0];
+    execute(pipeline, NO);
+    assert(![NSFileManager.defaultManager fileExistsAtPath:path(@"marker")]);
+    NSString *alts = [@"" stringByPaddingToLength:100 withString:@"x|" startingAtIndex:0];
+    expect([NSString stringWithFormat:@"grep -E '%@x' data | cat", alts], @"x\n");
+
+    assert(!ios_popen("nosuchcmd", "r"));
+    assert(!ios_popen("nosuchcmd", "w"));
+    expect(@"awk 'BEGIN { \"nosuchcmd\" | getline x; print \"after\" }'", @"after\n");
+    expect(@"echo $(echo nested)", @"nested\n");
+
+    NSString *unicode = [@"" stringByPaddingToLength:200 withString:@"é" startingAtIndex:0];
+    run([NSString stringWithFormat:@"alias zz='echo %@'", unicode]);
+    expect(@"zz AAAA", [unicode stringByAppendingString:@" AAAA\n"]);
+    selectSession(&B);
+    expect(@"alias zz", @"");
+    selectSession(&A);
+    expect(@"zz", [unicode stringByAppendingString:@"\n"]);
+    NSString *suffix = [@"" stringByPaddingToLength:200 withString:@"r" startingAtIndex:0];
+    put([@"+1" stringByAppendingString:suffix], @"abc\n");
+    execute(@"sort +1*", NO);
+    execute([@"sort +1 -2" stringByAppendingString:suffix], NO);
+
+    assert(fcntl(STDIN_FILENO, F_GETFD) >= 0);
+    expect(@"cat data | diff - data", @"");
+    assert(fcntl(STDIN_FILENO, F_GETFD) >= 0);
+    expect(@"awk 'BEGIN { close(\"/dev/stdout\"); print \"open\" }'", @"open\n");
+    FILE *in = tmpfile(), *out = tmpfile();
+    assert(in && out);
+    fputs("abc\n", in);
+    ios_setStreams(in, out, stderr);
+    for (NSString *cmd in @[@"cksum", @"sum"]) {
+        rewind(in);
+        assert(ios_system(cmd.UTF8String) == 0);
+        assert(fcntl(fileno(in), F_GETFD) >= 0);
+    }
+    ios_setStreams(stdin, stdout, stderr);
+    fclose(in);
+    fclose(out);
+    puts("Dispatch and stream ownership passed");
+}
+
+static void environmentTests(void) {
+    assert(!getenv("IOS_TEST_SCOPE"));
+    ios_setWindowSize(120, 41, &A);
+    expect(@"printenv PWD", [root stringByAppendingString:@"\n"]);
+    expect(@"printenv ROWS", @"41\n");
+    expect(@"COLUMNS=17 printenv COLUMNS", @"17\n");
+    assert(!strcmp(ios_getenv("COLUMNS"), "120"));
+    assert(!ios_setenv("COLUMNS", "90", 1));
+    assert(!strcmp(ios_getenv("COLUMNS"), "90"));
+    assert([environmentAsArray() filteredArrayUsingPredicate:
+        [NSPredicate predicateWithFormat:@"SELF BEGINSWITH 'PWD='"]].count == 1);
+    assert(!ios_setenv("IOS_TEST_SCOPE", "hostA", 1));
+    expect(@"IOS_TEST_SCOPE='one two' printenv IOS_TEST_SCOPE", @"one two\n");
+    expect(@"printenv IOS_TEST_SCOPE", @"hostA\n");
+    expect(@"IOS_TEST_SCOPE=first printenv IOS_TEST_SCOPE | cat", @"first\n");
+    expect(@"IOS_TEST_SCOPE=first echo hi | printenv IOS_TEST_SCOPE", @"hostA\n");
+    expect(@"IOS_TEST_SCOPE=temp echo once; printenv IOS_TEST_SCOPE", @"once\nhostA\n");
+    expect(@"env -i", @"");
+    expect(@"env -i IOS_TEST_SCOPE=new env", @"IOS_TEST_SCOPE=new\n");
+    expect(@"env IOS_TEST_SCOPE=child printenv IOS_TEST_SCOPE", @"child\n");
+    execute(@"env -u IOS_TEST_SCOPE printenv IOS_TEST_SCOPE", NO);
+    expect(@"printenv IOS_TEST_SCOPE", @"hostA\n");
+    run(@"export IOS_TEST_SCOPE='A value'");
+    expect(@"printenv IOS_TEST_SCOPE", @"A value\n");
+    selectSession(&B);
+    assert(!ios_getenv("IOS_TEST_SCOPE"));
+    run(@"setenv IOS_TEST_SCOPE B");
+    expect(@"printenv IOS_TEST_SCOPE", @"B\n");
+    selectSession(&A);
+    expect(@"printenv IOS_TEST_SCOPE", @"A value\n");
+    run(@"unsetenv IOS_TEST_SCOPE");
+    assert(!ios_getenv("IOS_TEST_SCOPE") && !getenv("IOS_TEST_SCOPE"));
+    NSString *saved = ios_getenv("PATH") ? @(ios_getenv("PATH")) : nil;
+    run(@"unsetenv PATH");
+    assert(!ios_getenv("PATH"));
+    expect(@"echo still alive", @"still alive\n");
+    if (saved) assert(!ios_setenv("PATH", saved.UTF8String, 1));
+    selectSession(&B);
+    expect(@"printenv IOS_TEST_SCOPE", @"B\n");
+    selectSession(&A);
+    puts("Environment isolation passed");
+}
+
+static void pathTests(void) {
+    NSString *outside = [root stringByAppendingString:@"-other"];
+    assert([NSFileManager.defaultManager createDirectoryAtPath:outside
+        withIntermediateDirectories:NO attributes:nil error:NULL]);
+    NSString *sample = [outside stringByAppendingPathComponent:@"outside"];
+    assert([@"private" writeToFile:sample atomically:NO encoding:NSUTF8StringEncoding error:NULL]);
+    NSString *relative = [NSString stringWithFormat:@"../%@/outside", outside.lastPathComponent];
+    execute([@"cat " stringByAppendingString:relative], NO);
+    execute([@"cat < " stringByAppendingString:relative], NO);
+    execute([@"echo bad > " stringByAppendingString:relative], NO);
+    assert(symlink(outside.fileSystemRepresentation, path(@"dirlink").fileSystemRepresentation) == 0);
+    execute(@"cat dirlink/outside", NO);
+    execute(@"echo bad > dirlink/new", NO);
+    assert(![NSFileManager.defaultManager fileExistsAtPath:[outside stringByAppendingPathComponent:@"new"]]);
+    assert(ios_setAllowedPaths(@[outside]));
+    expect(@"cat dirlink/outside", @"private");
+    ios_setAllowedPaths(@[]);
+    expect(@"echo ok > allowed", @"");
+    expect(@"cat < allowed", @"ok\n");
+    puts("Checked opens passed");
+}
+
+static void argumentTests(void) {
+    execute(@"cat data | tail -n 1152921504606846976", NO);
+    execute(@"tail -n ' -2' data", NO);
+    execute(@"tail -n -9223372036854775808 data", NO);
+    execute(@"tail -b 9223372036854775807 data", NO);
+    expect(@"tail -n -1 data", @"x\n");
+    put(@"acl", [@"" stringByPaddingToLength:9000 withString:@"a" startingAtIndex:0]);
+    put(@"target", @"unchanged\n");
+    struct stat before, after;
+    assert(!stat(path(@"target").fileSystemRepresentation, &before));
+    execute(@"chmod -E target < acl", NO);
+    assert(!stat(path(@"target").fileSystemRepresentation, &after));
+    assert(before.st_mode == after.st_mode);
+    execute(@"stat -f '%#+ -01111111111.1111111111Xd' data", NO);
+    expect(@"stat -f '%z' data", @"2\n");
+    put(@"pattern", @"one\ntwo\n\n");
+    expect(@"sed -n '1{N;P;x;d;};P' pattern", @"one\n\n");
+    expect(@"awk 'BEGIN {while ((getline line) > 0) {} print line}' data", @"x\n");
+    execute(@"awk '/{2}/' data", NO);
+    execute(@"awk '/(ab){1073741825}/' data", NO);
+    expect(@"awk '/x{1,2}/' data", @"x\n");
+    expect(@"awk '/x{0,3}/' data", @"x\n");
+    expect(@"awk '/(unused){0}x/' data", @"x\n");
+    expect(@"awk '/(x{1}){1}/' data", @"x\n");
+    NSString *chars = [@"" stringByPaddingToLength:300 withString:@"x" startingAtIndex:0];
+    expect([NSString stringWithFormat:@"awk '/[[:print:]%@]/' data", chars], @"x\n");
+    for (int n = 20; n <= 86; n += 66) {
+        NSString *stars = [@"" stringByPaddingToLength:n*2 withString:@"x*" startingAtIndex:0];
+        expect([NSString stringWithFormat:@"awk '/%@/' data", stars], @"x\n");
+    }
+    expect(@"env -i -S -v", @"");
+    expect(@"env -S 'echo split words' end", @"split words end\n");
+    NSString *value = [@"" stringByPaddingToLength:512 withString:@"x" startingAtIndex:0];
+    expect([NSString stringWithFormat:@"UNAME_MACHINE=%@ uname -m", value],
+        [[value substringToIndex:sizeof(((struct utsname *)0)->machine)-1] stringByAppendingString:@"\n"]);
+
+    // The product maps only whoami to id_main. Exercise the other modes
+    // using a fixture command dictionary without changing the product list.
+    NSDictionary *dict = @{@"id": @[@"shell.framework/shell", @"id_main", @"", @""]};
+    assert([dict writeToFile:path(@"id.plist") atomically:YES]);
+    assert(!addCommandList(path(@"id.plist")));
+    assert([run(@"id") containsString:@"uid="]);
+    assert(run(@"id -G").length > 1);
+    assert([run(@"id -p") containsString:@"groups"]);
+    NSMutableString *longDir = [NSMutableString string];
+    while (longDir.length < PATH_MAX - 1) [longDir appendString:@"./"];
+    [longDir deleteCharactersInRange:NSMakeRange(PATH_MAX - 1, 1)];
+    execute([@"cp data " stringByAppendingString:longDir], NO);
+    expect(@"cat data", @"x\n");
+    puts("Argument limits passed");
+}
+
+static void signalTests(void) {
+    const int signals[] = { SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGABRT, SIGBUS,
+        SIGSEGV, SIGUSR1, SIGUSR2, SIGFPE, SIGPIPE, SIGINFO };
+    enum { count = sizeof(signals) / sizeof(signals[0]) };
+    struct sigaction before[count], after;
+    for (int i = 0; i < count; ++i) assert(!sigaction(signals[i], NULL, &before[i]));
+    expect(@"echo ok | tee -i | sort | awk '{print}'", @"ok\n");
+    put(@"source", @"ok\n");
+    expect(@"gzip -k source", @"");
+    expect(@"cp source dest", @"");
+    for (int i = 0; i < count; ++i) {
+        assert(!sigaction(signals[i], NULL, &after));
+        assert(before[i].sa_handler == after.sa_handler);
+        assert(before[i].sa_flags == after.sa_flags);
+        assert(before[i].sa_mask == after.sa_mask);
+    }
+    puts("Host signal dispositions passed");
 }
 
 static void consecutiveRuns(void) {
@@ -124,7 +311,15 @@ static void pipelines(void) {
     }
     assert([run(@"wc -l big") intValue] == 200000);
     expect(@"cat big | tr a b | tr c d", changed);
+    const char *locale = setlocale(LC_ALL, NULL);
+    char *hostLocale = strdup(locale ?: "C");
     expect(@"sort -r letters | sort", @"a\nb\n");
+    assert(!strcmp(setlocale(LC_ALL, NULL), hostLocale));
+    free(hostLocale);
+    // The app's usual TMPDIR is outside Documents. Spill and reopen all
+    // runs inside the mini-root, and reject an explicit outside directory.
+    expect(@"TMPDIR=.. sort -S 1M -u big", @"line ac 1\nline ac 2\n");
+    execute(@"sort -T .. -S 1M -u big", NO);
     expect(@"sort -T . -S 1M -r big | sort -T . -S 1M -u", @"line ac 1\nline ac 2\n");
     for (NSString *file in [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:NULL])
         assert(![file hasPrefix:@".bsdsort."]);
@@ -178,6 +373,11 @@ int main(int argc, char **argv) {
             withIntermediateDirectories:NO attributes:nil error:NULL]);
         selectSession(&A);
         assert(ios_setMiniRoot(root));
+        signalTests();
+        dispatchTests();
+        argumentTests();
+        environmentTests();
+        pathTests();
         consecutiveRuns();
         pipelines();
         copies();

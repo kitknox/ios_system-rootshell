@@ -568,13 +568,15 @@ Cell *awkgetline(Node **a, int n)	/* get next line from specific input */
 			n = getrec(&record, &recsize, true);
 		else {			/* getline var */
 			n = getrec(&buf, &bufsize, false);
-			x = execute(a[0]);
-			setsval(x, buf);
-			if (is_number(x->sval)) {
-				x->fval = atof(x->sval);
-				x->tval |= NUM;
+			if (n > 0) {
+				x = execute(a[0]);
+				setsval(x, buf);
+				if (is_number(x->sval)) {
+					x->fval = atof(x->sval);
+					x->tval |= NUM;
+				}
+				tempfree(x);
 			}
-			tempfree(x);
 		}
 	}
 	setfval(r, (Awkfloat) n);
@@ -2000,9 +2002,12 @@ const char *filename(FILE *fp)
 		if (ferror(files[i].fp))
 			FATAL("i/o error occurred on %s", files[i].fname);
 		if (files[i].fp == thread_stdin || files[i].fp == thread_stdout ||
-		    files[i].fp == thread_stderr)
-			stat = freopen("/dev/null", "r+", files[i].fp) == NULL;
-		else if (files[i].mode == '|' || files[i].mode == LE)
+		    files[i].fp == thread_stderr) {
+			/* The caller owns this stream. Keep its reserved entry. */
+			stat = files[i].fp != thread_stdin && fflush(files[i].fp) == EOF;
+			if (i < 3)
+				break;
+		} else if (files[i].mode == '|' || files[i].mode == LE)
 			stat = pclose(files[i].fp) == -1;
 		else
 			stat = fclose(files[i].fp) == EOF;

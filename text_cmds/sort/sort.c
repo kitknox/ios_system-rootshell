@@ -376,11 +376,11 @@ set_locale(void)
 static void
 set_tmpdir(void)
 {
-	char *td;
-
-	td = getenv("TMPDIR");
-	if (td != NULL)
-		tmpdir = td;
+	const char *td = getenv("TMPDIR");
+	/* The app's scratch directory can be outside the mini-root. */
+	if (!td || !*td)
+		td = "/var/tmp";
+	tmpdir = ios_command_path_allowed(td) ? td : ".";
 }
 
 /*
@@ -717,7 +717,7 @@ parse_k(const char *s, struct key_specs *ks)
  * Parse POS in +POS -POS option.
  */
 static int
-parse_pos_obs(const char *s, int *nf, int *nc, char* sopts)
+parse_pos_obs(const char *s, int *nf, int *nc, char *sopts, size_t capacity)
 {
 	regex_t re;
 	regmatch_t pmatch[4];
@@ -750,10 +750,11 @@ parse_pos_obs(const char *s, int *nf, int *nc, char* sopts)
 	f[len] = '\0';
 
 	errno = 0;
-	*nf = (size_t) strtoul(f, NULL, 10);
-	if (errno != 0)
+	unsigned long field = strtoul(f, NULL, 10);
+	if (errno != 0 || field >= INT_MAX)
 		errx(2, "%s", getstr(11));
 
+	*nf = (int)field;
 	if (pmatch[2].rm_eo > pmatch[2].rm_so) {
 		len = pmatch[2].rm_eo - pmatch[2].rm_so - 1;
 		c = sort_malloc((len + 1) * sizeof(char));
@@ -762,16 +763,23 @@ parse_pos_obs(const char *s, int *nf, int *nc, char* sopts)
 		c[len] = '\0';
 
 		errno = 0;
-		*nc = (size_t) strtoul(c, NULL, 10);
-		if (errno != 0)
+		unsigned long column = strtoul(c, NULL, 10);
+		if (errno != 0 || column >= INT_MAX)
 			errx(2, "%s", getstr(11));
+		*nc = (int)column;
 	}
 
 	if (pmatch[3].rm_eo > pmatch[3].rm_so) {
 
 		len = pmatch[3].rm_eo - pmatch[3].rm_so;
 
-		strncpy(sopts, s + pmatch[3].rm_so, len);
+		if (len >= capacity) {
+			sort_free(c);
+			sort_free(f);
+			regfree(&re);
+			errx(2, "%s", getstr(11));
+		}
+		memcpy(sopts, s + pmatch[3].rm_so, len);
 		sopts[len] = '\0';
 	}
 
@@ -793,7 +801,8 @@ end:
 void
 fix_obsolete_keys(int *argc, char **argv)
 {
-	char sopt[129];
+	/* Both suffixes plus four decimal positions and punctuation. */
+	char sopt[2 * 128 + 4 * 12 + 8];
 
 	for (int i = 1; i < *argc; i++) {
 		char *arg1;
@@ -807,7 +816,7 @@ fix_obsolete_keys(int *argc, char **argv)
 			sopts1[0] = 0;
 			c1 = f1 = 0;
 
-			if (parse_pos_obs(arg1 + 1, &f1, &c1, sopts1) < 0)
+			if (parse_pos_obs(arg1 + 1, &f1, &c1, sopts1, sizeof(sopts1)) < 0)
 				continue;
 			else {
 				f1 += 1;
@@ -824,10 +833,10 @@ fix_obsolete_keys(int *argc, char **argv)
 						c2 = f2 = 0;
 
 						if (parse_pos_obs(arg2 + 1,
-						    &f2, &c2, sopts2) >= 0) {
+						    &f2, &c2, sopts2, sizeof(sopts2)) >= 0) {
 							if (c2 > 0)
 								f2 += 1;
-							sprintf(sopt, "-k%d.%d%s,%d.%d%s",
+							snprintf(sopt, sizeof(sopt), "-k%d.%d%s,%d.%d%s",
 							    f1, c1, sopts1, f2, c2, sopts2);
 							argv[i] = sort_strdup(sopt);
 							for (int j = i + 1; j + 1 < *argc; j++)
@@ -837,7 +846,7 @@ fix_obsolete_keys(int *argc, char **argv)
 						}
 					}
 				}
-				sprintf(sopt, "-k%d.%d%s", f1, c1, sopts1);
+				snprintf(sopt, sizeof(sopt), "-k%d.%d%s", f1, c1, sopts1);
 				argv[i] = sort_strdup(sopt);
 			}
 		}

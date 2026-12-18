@@ -5,6 +5,10 @@
 
 #include "ios_pipeline.h"
 #include "ios_shell_words.h"
+#include "ios_shell_parser.h"
+#include "ios_env_manager.h"
+#include <errno.h>
+#include <fcntl.h>
 #include "ios_system.h"
 #include "ios_thread_pool.h"
 #include <stdlib.h>
@@ -20,6 +24,7 @@
 
 // Pipeline stage structure
 struct _ios_pipeline_stage {
+    ios_env_t *environment;
     char* command;                          // Command string
     FILE* stdin_stream;                     // Input stream
     FILE* stdout_stream;                    // Output stream
@@ -71,30 +76,21 @@ static void* pipeline_stage_thread(void* arg) {
         ios_switchSession(stage->session);
     }
 
-    // Set child streams (for params setup) via the exported function
-    extern void ios_setChildStreams(FILE*, FILE*, FILE*);
-    ios_setChildStreams(stage->stdin_stream, stage->stdout_stream, stage->stderr_stream);
-
-    // Also set thread streams (for execution fallback)
+    // Stage streams are borrowed by ios_system. The stage closes its
+    // internal endpoints after the command (including substitutions) exits.
     thread_stdin = stage->stdin_stream;
     thread_stdout = stage->stdout_stream;
     thread_stderr = stage->stderr_stream;
 
-    // Force ios_system to wait for command completion (otherwise it creates a detached
-    // thread and returns immediately, but we need the command to finish before we can
-    // clean up streams)
-    extern bool joinMainThread;
-    bool savedJoinMainThread = joinMainThread;
-    joinMainThread = true;
-
-    int result = ios_system(stage->command);
+    // The launching thread can be a command with its own environment.
+    int result = 1;
+    if (stage->environment && ios_env_use(stage->environment) == 0)
+        result = ios_run_synchronously(stage->command);
+    stage->environment = NULL;
+    ios_env_cleanup_thread();
 
     ios_releaseCurrentSession();
 
-    joinMainThread = savedJoinMainThread;
-
-    // Clear child streams after command completes (ios_system may have already done this)
-    ios_setChildStreams(NULL, NULL, NULL);
 
     // Flush all output streams first to ensure data is written
     if (stage->stdout_stream) {
@@ -144,7 +140,7 @@ static int parse_pipeline(const char *command, char **stages, int limit, bool *s
     const char *start = command;
     const char *p = command;
     char quote = 0;
-    while (count < limit) {
+    for (;;) {
         const char *end = p;
         if (*p) {
             if (!ios_shell_step(&p, &quote, NULL)) continue;
@@ -159,11 +155,22 @@ static int parse_pipeline(const char *command, char **stages, int limit, bool *s
             } else continue;
         }
         while (start < end && *start == ' ') start++;
-        if (end > start) stages[count++] = strndup(start, end - start);
+        if (end > start) {
+            if (count == limit) {
+                errno = E2BIG;
+                goto fail;
+            }
+            stages[count] = strndup(start, end - start);
+            if (!stages[count]) goto fail;
+            count++;
+        }
         if (!*p) break;
         start = p;
     }
     return count;
+fail:
+    while (count) free(stages[--count]);
+    return -1;
 }
 
 /**
@@ -199,22 +206,29 @@ ios_pipeline_t* ios_pipeline_execute(const char* command, const ios_pipeline_opt
     pipeline->num_stages = parse_pipeline(command, stage_commands, MAX_PIPELINE_STAGES,
                                           &pipeline->share_stderr);
 
-    if (pipeline->num_stages == 0) {
+    if (pipeline->num_stages <= 0) {
+        if (errno == E2BIG)
+            fprintf(options->error ?: stderr, "pipeline: maximum of %d stages exceeded\n", MAX_PIPELINE_STAGES);
+        pthread_mutex_destroy(&pipeline->mutex);
+        pthread_cond_destroy(&pipeline->all_complete);
         free(pipeline);
         return NULL;
     }
 
-    // Set up each stage
+    // Initialize every ownership field before allocating any pipe. Cleanup
+    // can then handle a partial pipeline without closing descriptor zero.
     for (int i = 0; i < pipeline->num_stages; i++) {
-        ios_pipeline_stage_t* stage = &pipeline->stages[i];
-
+        ios_pipeline_stage_t *stage = &pipeline->stages[i];
         stage->command = stage_commands[i];
         stage->session = options->session;
         atomic_init(&stage->status, IOS_STAGE_PENDING);
         atomic_init(&stage->exit_code, 0);
-        stage->pipe_to_next[0] = -1;
-        stage->pipe_to_next[1] = -1;
-        stage->thread_id = 0;
+        stage->pipe_to_next[0] = stage->pipe_to_next[1] = -1;
+    }
+    for (int i = 0; i < pipeline->num_stages; i++) {
+        ios_pipeline_stage_t *stage = &pipeline->stages[i];
+        stage->environment = ios_env_snapshot();
+        if (!stage->environment) goto fail;
 
         // Set up stdin
         if (i == 0) {
@@ -225,12 +239,8 @@ ios_pipeline_t* ios_pipeline_execute(const char* command, const ios_pipeline_opt
             // Read from previous stage's POSIX pipe (read end)
             int prev_read_fd = pipeline->stages[i-1].pipe_to_next[0];
             stage->stdin_stream = fdopen(prev_read_fd, "r");
-            if (!stage->stdin_stream) {
-                fprintf(stderr, "[ios_pipeline] Failed to fdopen read end of pipe for stage %d\n", i);
-            } else {
-                // Mark FD as transferred to FILE* (fclose will close it)
-                pipeline->stages[i-1].pipe_to_next[0] = -1;
-            }
+            if (!stage->stdin_stream) goto fail;
+            pipeline->stages[i-1].pipe_to_next[0] = -1;
             stage->stdin_is_external = false;  // We created this, we close it
         }
 
@@ -240,32 +250,13 @@ ios_pipeline_t* ios_pipeline_execute(const char* command, const ios_pipeline_opt
             stage->stdout_stream = options->output ? options->output : stdout;
             stage->stdout_is_external = true;  // Provided by caller, don't close
         } else {
-            // Create POSIX pipe to next stage
-            if (pipe(stage->pipe_to_next) != 0) {
-                fprintf(stderr, "[ios_pipeline] Failed to create pipe for stage %d\n", i);
-                // Cleanup and fail
-                for (int j = 0; j < i; j++) {
-                    free(pipeline->stages[j].command);
-                    if (pipeline->stages[j].pipe_to_next[0] >= 0) {
-                        close(pipeline->stages[j].pipe_to_next[0]);
-                    }
-                    if (pipeline->stages[j].pipe_to_next[1] >= 0) {
-                        close(pipeline->stages[j].pipe_to_next[1]);
-                    }
-                }
-                free(pipeline->stages[i].command);
-                free(pipeline);
-                return NULL;
-            }
-            // pipe_to_next[0] = read end (for next stage's stdin)
-            // pipe_to_next[1] = write end (for this stage's stdout)
+            // Even the FILE flush on the stage thread can encounter an
+            // early reader exit. Suppress SIGPIPE on this endpoint only.
+            if (pipe(stage->pipe_to_next) ||
+                fcntl(stage->pipe_to_next[1], F_SETNOSIGPIPE, 1) < 0) goto fail;
             stage->stdout_stream = fdopen(stage->pipe_to_next[1], "w");
-            if (!stage->stdout_stream) {
-                fprintf(stderr, "[ios_pipeline] Failed to fdopen write end of pipe for stage %d\n", i);
-            } else {
-                // Mark FD as transferred to FILE* (fclose will close it)
-                stage->pipe_to_next[1] = -1;
-            }
+            if (!stage->stdout_stream) goto fail;
+            stage->pipe_to_next[1] = -1;
             stage->stdout_is_external = false;  // We created this, we close it
         }
 
@@ -277,7 +268,7 @@ ios_pipeline_t* ios_pipeline_execute(const char* command, const ios_pipeline_opt
                 stage->stderr_is_external = true;  // Provided by caller, don't close
             } else {
                 stage->stderr_stream = stage->stdout_stream;
-                stage->stderr_is_external = stage->stdout_is_external;  // Inherits from stdout
+                stage->stderr_is_external = true;  // stdout owns this shared stream
             }
         } else {
             // Each stage gets its own stderr (TODO: could be optimized)
@@ -293,8 +284,14 @@ ios_pipeline_t* ios_pipeline_execute(const char* command, const ios_pipeline_opt
         // Create thread for this stage
         if (pthread_create(&stage->thread_id, NULL, pipeline_stage_thread, stage) != 0) {
             fprintf(stderr, "[ios_pipeline] Failed to create thread for stage %d\n", i);
+            // Release both endpoints now so adjacent stages can finish.
+            if (!stage->stdin_is_external) fclose(stage->stdin_stream);
+            if (!stage->stdout_is_external) fclose(stage->stdout_stream);
+            stage->stdin_stream = stage->stdout_stream = NULL;
+            stage->thread_id = 0;
             atomic_store(&stage->status, IOS_STAGE_FAILED);
             atomic_store(&stage->exit_code, -1);
+            atomic_fetch_add(&pipeline->completed_count, 1);
         } else {
             atomic_fetch_add(&pipeline->running_count, 1);
         }
@@ -303,6 +300,11 @@ ios_pipeline_t* ios_pipeline_execute(const char* command, const ios_pipeline_opt
     atomic_store(&pipeline->all_started, true);
 
     return pipeline;
+
+fail:
+    fprintf(options->error ?: stderr, "pipeline: %s\n", strerror(errno));
+    ios_pipeline_destroy(pipeline);
+    return NULL;
 }
 
 /**
@@ -415,6 +417,9 @@ void ios_pipeline_destroy(ios_pipeline_t* pipeline) {
     for (int i = 0; i < pipeline->num_stages; i++) {
         ios_pipeline_stage_t* stage = &pipeline->stages[i];
 
+        if (stage->stdin_stream && !stage->stdin_is_external) fclose(stage->stdin_stream);
+        if (stage->stdout_stream && !stage->stdout_is_external) fclose(stage->stdout_stream);
+        ios_env_release(stage->environment);
         if (stage->command) {
             free(stage->command);
         }

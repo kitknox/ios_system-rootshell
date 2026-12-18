@@ -1,11 +1,4 @@
-/*
- * ios_env_manager.h
- * Thread-safe per-thread environment variable management with copy-on-write semantics
- *
- * Each pthread has its own environment that is inherited (copied) from the parent thread.
- * Modifications (setenv/unsetenv) are thread-local and don't affect other threads.
- */
-
+/* Immutable session environments with thread-local command overrides. */
 #ifndef IOS_ENV_MANAGER_H
 #define IOS_ENV_MANAGER_H
 
@@ -15,6 +8,21 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+typedef struct ios_env ios_env_t;
+
+// Snapshots and local scopes return an owned reference. ios_env_use consumes
+// that reference, including NULL to resume the selected session's environment.
+ios_env_t **ios_env_session_slot(void);
+ios_env_t *ios_env_defaults(void);
+// Update session metadata (cwd/terminal size), even from another tab's thread.
+int ios_env_set_session_value(ios_env_t **target, const char *name, const char *value);
+ios_env_t *ios_env_snapshot(void);
+ios_env_t *ios_env_local(void);
+void ios_env_release(ios_env_t *env);
+int ios_env_use(ios_env_t *env);
+int ios_env_replace(char *const envp[]);
+void ios_env_allow_export(bool enabled);
 
 /**
  * Initialize the environment manager subsystem
@@ -30,14 +38,8 @@ void ios_env_manager_init(void);
 void ios_env_manager_shutdown(void);
 
 /**
- * Initialize environment for current thread
- * Copies parent thread's environment (copy-on-write)
- * If no parent, initializes from process environment
- *
- * @param parent_tid Parent thread ID (0 for no parent, use process environment)
- *
- * Must be called once per thread before any environment operations
- * Thread-safe: Each thread calls for itself
+ * Compatibility helper for workers that inherit an existing local scope.
+ * Otherwise start from the selected session. Ordinary threads attach lazily.
  */
 void ios_env_init_thread(pthread_t parent_tid);
 
@@ -45,7 +47,7 @@ void ios_env_init_thread(pthread_t parent_tid);
  * Cleanup environment for current thread
  * Frees all environment variables and storage
  *
- * Must be called when thread terminates
+ * Called automatically at thread exit unless cleaned up earlier
  * Thread-safe: Each thread calls for itself
  */
 void ios_env_cleanup_thread(void);
@@ -57,13 +59,13 @@ void ios_env_cleanup_thread(void);
  * @param name Variable name
  * @return Variable value or NULL if not found
  *
- * The returned pointer is valid until the variable is modified or thread exits
+ * The returned pointer is valid until the next environment update or scope change
  */
 char* ios_env_getenv(const char* name);
 
 /**
  * Set environment variable for current thread
- * Thread-safe write operation (only affects current thread)
+ * Updates the command snapshot or, on the host, the selected session.
  *
  * @param name Variable name
  * @param value Variable value
@@ -74,7 +76,7 @@ int ios_env_setenv(const char* name, const char* value, int overwrite);
 
 /**
  * Unset environment variable for current thread
- * Thread-safe write operation (only affects current thread)
+ * Updates the command snapshot or, on the host, the selected session.
  *
  * @param name Variable name
  * @return 0 on success, -1 on error (sets errno)

@@ -449,10 +449,10 @@ output(const struct stat *st, const char *file,
 		if (isdigit((unsigned)*statfmt)) {
 			size = 0;
 			while (isdigit((unsigned)*statfmt)) {
-				size = (size * 10) + (*statfmt - '0');
-				statfmt++;
-				if (size < 0)
+				int digit = *statfmt++ - '0';
+				if (size > ((int)sizeof(buf) - 1 - digit) / 10)
 					goto badfmt;
+				size = size * 10 + digit;
 			}
 		}
 
@@ -462,10 +462,10 @@ output(const struct stat *st, const char *file,
 
 			prec = 0;
 			while (isdigit((unsigned)*statfmt)) {
-				prec = (prec * 10) + (*statfmt - '0');
-				statfmt++;
-				if (prec < 0)
+				int digit = *statfmt++ - '0';
+				if (prec > ((int)sizeof(buf) - 1 - digit) / 10)
 					goto badfmt;
+				prec = prec * 10 + digit;
 			}
 		}
 
@@ -553,7 +553,7 @@ format1(const struct stat *st,
     int hilo, int what)
 {
 	u_int64_t data;
-	char *sdata, lfmt[24], tmp[20];
+	char *sdata, lfmt[64], tmp[20];
 	char smode[12], sid[12], path[PATH_MAX + 4];
 	struct passwd *pw;
 	struct group *gr;
@@ -882,17 +882,17 @@ format1(const struct stat *st,
 	 * Assemble the format string for passing to printf(3).
 	 */
 	lfmt[0] = '\0';
-	(void)strcat(lfmt, "%");
+	(void)strlcat(lfmt, "%", sizeof(lfmt));
 	if (flags & FLAG_POUND)
-		(void)strcat(lfmt, "#");
+		(void)strlcat(lfmt, "#", sizeof(lfmt));
 	if (flags & FLAG_SPACE)
-		(void)strcat(lfmt, " ");
+		(void)strlcat(lfmt, " ", sizeof(lfmt));
 	if (flags & FLAG_PLUS)
-		(void)strcat(lfmt, "+");
+		(void)strlcat(lfmt, "+", sizeof(lfmt));
 	if (flags & FLAG_MINUS)
-		(void)strcat(lfmt, "-");
+		(void)strlcat(lfmt, "-", sizeof(lfmt));
 	if (flags & FLAG_ZERO)
-		(void)strcat(lfmt, "0");
+		(void)strlcat(lfmt, "0", sizeof(lfmt));
 
 	/*
 	 * Only the timespecs support the FLOAT output format, and that
@@ -905,9 +905,9 @@ format1(const struct stat *st,
 		if (prec == 0) {
 			if (size != -1) {
 				(void)snprintf(tmp, sizeof(tmp), "%d", size);
-				(void)strcat(lfmt, tmp);
+				(void)strlcat(lfmt, tmp, sizeof(lfmt));
 			}
-			(void)strcat(lfmt, "d");
+			(void)strlcat(lfmt, "d", sizeof(lfmt));
 			return (snprintf(buf, blen, lfmt, ts.tv_sec));
 		}
 
@@ -929,22 +929,22 @@ format1(const struct stat *st,
 		 */
 		if (size > 0) {
 			(void)snprintf(tmp, sizeof(tmp), "%d", size);
-			(void)strcat(lfmt, tmp);
+			(void)strlcat(lfmt, tmp, sizeof(lfmt));
 		}
-		(void)strcat(lfmt, "d");
+		(void)strlcat(lfmt, "d", sizeof(lfmt));
 
 		/*
 		 * The stuff after the decimal point always needs zero
 		 * filling.
 		 */
-		(void)strcat(lfmt, ".%0");
+		(void)strlcat(lfmt, ".%0", sizeof(lfmt));
 
 		/*
 		 * We can "print" at most nine digits of precision.  The
 		 * rest we will pad on at the end.
 		 */
 		(void)snprintf(tmp, sizeof(tmp), "%dd", prec > 9 ? 9 : prec);
-		(void)strcat(lfmt, tmp);
+		(void)strlcat(lfmt, tmp, sizeof(lfmt));
 
 		/*
 		 * For precision of less that nine digits, trim off the
@@ -968,11 +968,11 @@ format1(const struct stat *st,
 	 */
 	if (size != -1) {
 		(void)snprintf(tmp, sizeof(tmp), "%d", size);
-		(void)strcat(lfmt, tmp);
+		(void)strlcat(lfmt, tmp, sizeof(lfmt));
 	}
 	if (prec != -1) {
 		(void)snprintf(tmp, sizeof(tmp), ".%d", prec);
-		(void)strcat(lfmt, tmp);
+		(void)strlcat(lfmt, tmp, sizeof(lfmt));
 	}
 
 	/*
@@ -982,7 +982,7 @@ format1(const struct stat *st,
         if (sdata == NULL) {
 			errx(1, "%.*s: bad format", (int)flen, fmt);
         }
-		(void)strcat(lfmt, "s");
+		(void)strlcat(lfmt, "s", sizeof(lfmt));
 		return (snprintf(buf, blen, lfmt, sdata));
 	}
 
@@ -996,12 +996,12 @@ format1(const struct stat *st,
 	/*
 	 * The four "numeric" output forms.
 	 */
-	(void)strcat(lfmt, "ll");
+	(void)strlcat(lfmt, "ll", sizeof(lfmt));
 	switch (ofmt) {
-	case FMTF_DECIMAL:	(void)strcat(lfmt, "d");	break;
-	case FMTF_OCTAL:		(void)strcat(lfmt, "o");	break;
-	case FMTF_UNSIGNED:	(void)strcat(lfmt, "u");	break;
-	case FMTF_HEX:		(void)strcat(lfmt, "x");	break;
+	case FMTF_DECIMAL:	(void)strlcat(lfmt, "d", sizeof(lfmt));	break;
+	case FMTF_OCTAL:		(void)strlcat(lfmt, "o", sizeof(lfmt));	break;
+	case FMTF_UNSIGNED:	(void)strlcat(lfmt, "u", sizeof(lfmt));	break;
+	case FMTF_HEX:		(void)strlcat(lfmt, "x", sizeof(lfmt));	break;
 	}
 
 	return (snprintf(buf, blen, lfmt, data));

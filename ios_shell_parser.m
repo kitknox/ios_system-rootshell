@@ -1,3 +1,4 @@
+#include "ios_trace.h"
 /*
  * ios_shell_parser.m
  * Shell parsing for sequential, conditional, and command substitution execution
@@ -23,7 +24,6 @@ extern void ios_waitpid(pid_t pid);
 extern void ios_storeThreadId(pthread_t thread);
 extern pid_t ios_currentPid(void);
 extern void ios_setCurrentPid(pid_t pid);
-extern bool joinMainThread;
 
 // Consume the outer ios_fork() sentinel for this thread, mirroring what
 // run_function/cleanup_function would do for an asynchronous dispatch:
@@ -137,12 +137,12 @@ static char* capture_command_output(const char* command) {
     // ios_waitpid blocks correctly.
     pid_t saved_outer_pid = ios_currentPid();
 
-    NSLog(@"[ios_shell_parser] Capturing output of: %s", command);
+    IOS_TRACE(@"[ios_shell_parser] Capturing output of: %s", command);
 
     // Create pipe for capturing output
     int pipefd[2];
     if (pipe(pipefd) != 0) {
-        NSLog(@"[ios_shell_parser] Failed to create pipe for substitution");
+        IOS_TRACE(@"[ios_shell_parser] Failed to create pipe for substitution");
         return strdup("");
     }
 
@@ -154,14 +154,13 @@ static char* capture_command_output(const char* command) {
         return strdup("");
     }
 
-    // Set child streams to redirect stdout to our pipe
-    ios_setChildStreams(NULL, write_stream, NULL);
-
-    bool saved_join = joinMainThread;
-    joinMainThread = true;  // Force synchronous execution
+    // Borrow the capture stream for the entire command, including pipelines
+    // and parse failures. This function owns the only close.
+    FILE *saved_stdout = thread_stdout;
+    thread_stdout = write_stream;
 
     pid_t pid = ios_fork();
-    (void)ios_system(command);  // Execute command, output goes to pipe
+    (void)ios_run_synchronously(command);  // Execute command, output goes to pipe
     ios_waitpid(pid);
 
     // Restore the outer pid so the post-substitution work in the calling
@@ -172,15 +171,9 @@ static char* capture_command_output(const char* command) {
     // the outer ios_system would land on the released inner slot.
     ios_setCurrentPid(saved_outer_pid);
 
-    joinMainThread = saved_join;
 
-    // Clear child streams
-    ios_setChildStreams(NULL, NULL, NULL);
-
-    // Close write end to signal EOF
-    fflush(write_stream);
+    thread_stdout = saved_stdout;
     fclose(write_stream);
-    // Note: fclose closes the underlying fd (pipefd[1])
 
     // Read all output from pipe
     size_t capacity = 4096;
@@ -213,7 +206,7 @@ static char* capture_command_output(const char* command) {
         buffer[--total] = '\0';
     }
 
-    NSLog(@"[ios_shell_parser] Captured %zu bytes: '%s'", total, buffer);
+    IOS_TRACE(@"[ios_shell_parser] Captured %zu bytes: '%s'", total, buffer);
 
     return buffer;
 }
@@ -250,7 +243,7 @@ char* ios_expand_substitutions(const char* input) {
         char* close_paren = find_matching_paren(dollar_paren + 2);
         if (close_paren == NULL) {
             // Unmatched, leave as literal
-            NSLog(@"[ios_shell_parser] Unmatched $( in: %s", input);
+            IOS_TRACE(@"[ios_shell_parser] Unmatched $( in: %s", input);
             break;
         }
 
@@ -291,7 +284,7 @@ char* ios_expand_substitutions(const char* input) {
         char* backtick2 = ios_shell_find(backtick1 + 1, "`");
         if (backtick2 == NULL) {
             // Unmatched backtick
-            NSLog(@"[ios_shell_parser] Unmatched backtick in: %s", input);
+            IOS_TRACE(@"[ios_shell_parser] Unmatched backtick in: %s", input);
             break;
         }
 
@@ -384,7 +377,7 @@ static char** parse_semicolons(const char* input, int* count) {
 int ios_execute_sequential(const char* command) {
     release_outer_fork_sentinel();
 
-    NSLog(@"[ios_shell_parser] Sequential execution: %s", command);
+    IOS_TRACE(@"[ios_shell_parser] Sequential execution: %s", command);
 
     int count = 0;
     char** segments = parse_semicolons(command, &count);
@@ -398,7 +391,7 @@ int ios_execute_sequential(const char* command) {
     for (int i = 0; i < count; i++) {
         if (segments[i] == NULL || strlen(segments[i]) == 0) continue;
 
-        NSLog(@"[ios_shell_parser] Executing segment %d/%d: %s", i+1, count, segments[i]);
+        IOS_TRACE(@"[ios_shell_parser] Executing segment %d/%d: %s", i+1, count, segments[i]);
 
         // Note: Mutex is unlocked by ios_system.m before calling this function
         pid_t pid = ios_fork();
@@ -495,7 +488,7 @@ void ios_free_cmd_nodes(ios_cmd_node_t* head) {
 int ios_execute_conditional(const char* command) {
     release_outer_fork_sentinel();
 
-    NSLog(@"[ios_shell_parser] Conditional execution: %s", command);
+    IOS_TRACE(@"[ios_shell_parser] Conditional execution: %s", command);
 
     ios_cmd_node_t* nodes = parse_conditionals(command);
     if (nodes == NULL) return 0;
@@ -505,7 +498,7 @@ int ios_execute_conditional(const char* command) {
     for (ios_cmd_node_t* node = nodes; node != NULL; node = node->next) {
         if (node->command == NULL || strlen(node->command) == 0) continue;
 
-        NSLog(@"[ios_shell_parser] Executing: %s (next_op=%d)",
+        IOS_TRACE(@"[ios_shell_parser] Executing: %s (next_op=%d)",
               node->command, node->next_op);
 
         // Note: Mutex is unlocked by ios_system.m before calling this function
@@ -517,11 +510,11 @@ int ios_execute_conditional(const char* command) {
         if (node->next != NULL) {
             if (node->next_op == IOS_OP_AND && result != 0) {
                 // && failed, stop chain
-                NSLog(@"[ios_shell_parser] && short-circuit: command failed with %d", result);
+                IOS_TRACE(@"[ios_shell_parser] && short-circuit: command failed with %d", result);
                 break;
             } else if (node->next_op == IOS_OP_OR && result == 0) {
                 // || succeeded, stop chain
-                NSLog(@"[ios_shell_parser] || short-circuit: command succeeded");
+                IOS_TRACE(@"[ios_shell_parser] || short-circuit: command succeeded");
                 break;
             }
         }

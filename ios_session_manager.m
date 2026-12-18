@@ -435,6 +435,8 @@ void ios_session_get_stats(int* total_sessions, int* total_refs) {
  */
 void ios_session_init_params(sessionParameters* sp) {
 
+    sp->environment = ios_env_defaults();
+    sp->aliases = (__bridge_retained void *)[NSMutableDictionary new];
     sp->isMainThread = true;
     sp->current_command_root_thread = 0;
     sp->lastThreadId = 0;
@@ -491,12 +493,18 @@ void ios_session_init_params(sessionParameters* sp) {
     sp->currentDir[MAXPATHLEN - 1] = '\0';
     strncpy(sp->previousDirectory, sp->currentDir, MAXPATHLEN);
     strcpy(sp->localMiniRoot, "");
+    ios_env_set_session_value(&sp->environment, "PWD", sp->currentDir);
+    ios_env_set_session_value(&sp->environment, "COLUMNS", sp->columns);
+    ios_env_set_session_value(&sp->environment, "LINES", sp->lines);
+    ios_env_set_session_value(&sp->environment, "ROWS", sp->lines);
 }
 
 /**
  * Cleanup session parameters
  */
 void ios_session_cleanup_params(sessionParameters* sp) {
+    ios_env_release(sp->environment);
+    if (sp->aliases) CFRelease(sp->aliases);
     // Free command name array if allocated
     if (sp->commandName != NULL) {
         for (int i = 0; i < sp->numCommandsAllocated; i++) {
@@ -508,19 +516,8 @@ void ios_session_cleanup_params(sessionParameters* sp) {
         sp->commandName = NULL;
     }
 
-    // Close file handles if they're not standard streams
-    if (sp->stdin != NULL && sp->stdin != stdin) {
-        fclose(sp->stdin);
-    }
-    if (sp->stdout != NULL && sp->stdout != stdout) {
-        fclose(sp->stdout);
-    }
-    if (sp->stderr != NULL && sp->stderr != stderr) {
-        fclose(sp->stderr);
-    }
-    if (sp->tty != NULL && sp->tty != stdin) {
-        fclose(sp->tty);
-    }
+    // ios_setStreams and ios_settty borrow caller-owned streams. The
+    // caller may have already closed them or supplied one FILE twice.
 
     if (sp->cancel_pipe_read_fd >= 0) {
         close(sp->cancel_pipe_read_fd);

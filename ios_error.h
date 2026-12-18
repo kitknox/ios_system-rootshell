@@ -14,6 +14,7 @@ extern "C" {
 #endif
 
 #include <unistd.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <pthread.h>
@@ -22,6 +23,7 @@ extern "C" {
 #include <time.h>
 #include <sys/signal.h>
 #include <poll.h>
+#include <locale.h>
 
 // Bundled commands share the ios_system getopt implementation. Resolve its
 // parser state through per-thread accessors after the SDK declarations above.
@@ -52,8 +54,18 @@ char **ios_optarg_ptr(void);
 #ifndef __cplusplus
   #define getwchar() fgetwc(thread_stdin)
   #define putwchar(a) fputwc(a, thread_stdout)
-  // iswprint depends on the given locale, and setlocale() fails on iOS:
+  // Legacy command code expects printable wide characters on iOS:
   #define iswprint(a) 1
+  // Command code borrows the three streams. The dispatcher owns cleanup.
+  int ios_command_close(int fd);
+  int ios_command_fclose(FILE *stream);
+  bool ios_command_path_allowed(const char *path);
+  int ios_command_open(const char *path, int flags, ...);
+  FILE *ios_command_fopen(const char *path, const char *mode);
+  #define open ios_command_open
+  #define fopen ios_command_fopen
+  #define close ios_command_close
+  #define fclose ios_command_fclose
   #define write ios_write
   #define read ios_read
   #define select ios_select
@@ -92,12 +104,16 @@ extern __thread FILE* thread_stderr;
 #define execvp ios_execv
 #define execve ios_execve
 #define dup2 ios_dup2
+char *ios_command_setlocale(int category, const char *name);
+#define setlocale ios_command_setlocale
 #define getenv ios_getenv
 #define setenv ios_setenv
 #define unsetenv ios_unsetenv
 #define putenv ios_putenv
 #define fchdir ios_fchdir
 #define signal ios_signal
+int ios_sigaction(int, const struct sigaction *, struct sigaction *);
+#define sigaction(...) ios_sigaction(__VA_ARGS__)
 #define ioctl ios_ioctl
 
 extern int ios_executable(const char* cmd); // is this command part of the "shell" commands?

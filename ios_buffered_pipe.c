@@ -18,6 +18,7 @@
 
 // Pipe structure
 struct _ios_buffered_pipe {
+    _Atomic(unsigned) references; // creator plus one per open FILE
     // Ring buffer
     uint8_t* buffer;
     size_t capacity;
@@ -198,6 +199,7 @@ ios_buffered_pipe_t* ios_pipe_create(const ios_pipe_config_t* config) {
         return NULL;
     }
 
+    atomic_init(&pipe->references, 1);
     atomic_init(&pipe->head, 0);
     atomic_init(&pipe->tail, 0);
 
@@ -401,6 +403,7 @@ void ios_pipe_destroy(ios_buffered_pipe_t* pipe) {
         return;
     }
 
+    if (atomic_fetch_sub(&pipe->references, 1) != 1) return;
     ios_pipe_close_write(pipe);
     ios_pipe_close_read(pipe);
 
@@ -552,13 +555,17 @@ static int pipe_write_fn(void* cookie, const char* buf, int size) {
 // Close callback for funopen (for read end)
 static int pipe_close_read_fn(void* cookie) {
     ios_buffered_pipe_t* pipe = (ios_buffered_pipe_t*)cookie;
-    return ios_pipe_close_read(pipe);
+    int result = ios_pipe_close_read(pipe);
+    ios_pipe_destroy(pipe);
+    return result;
 }
 
 // Close callback for funopen (for write end)
 static int pipe_close_write_fn(void* cookie) {
     ios_buffered_pipe_t* pipe = (ios_buffered_pipe_t*)cookie;
-    return ios_pipe_close_write(pipe);
+    int result = ios_pipe_close_write(pipe);
+    ios_pipe_destroy(pipe);
+    return result;
 }
 
 FILE* ios_pipe_fdopen_read(ios_buffered_pipe_t* pipe) {
@@ -574,6 +581,7 @@ FILE* ios_pipe_fdopen_read(ios_buffered_pipe_t* pipe) {
         return NULL;
     }
 
+    atomic_fetch_add(&pipe->references, 1);
     // Disable buffering for more responsive pipe behavior
     setvbuf(fp, NULL, _IONBF, 0);
 
@@ -593,6 +601,7 @@ FILE* ios_pipe_fdopen_write(ios_buffered_pipe_t* pipe) {
         return NULL;
     }
 
+    atomic_fetch_add(&pipe->references, 1);
     // Disable buffering for more responsive pipe behavior
     setvbuf(fp, NULL, _IONBF, 0);
 

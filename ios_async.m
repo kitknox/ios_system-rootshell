@@ -1,3 +1,4 @@
+#include "ios_trace.h"
 /*
  * ios_async.c
  * Asynchronous command execution implementation
@@ -254,7 +255,7 @@ ios_command_t* ios_system_async(const char* command, const ios_async_options_t* 
     // Create execution thread
     if (pthread_create(&cmd->thread_id, NULL, command_thread_func, cmd) != 0) {
         // Only log errors, not routine operations
-        NSLog(@"[ios_async] Failed to create thread for command: %s", command);
+        IOS_TRACE(@"[ios_async] Failed to create thread for command: %s", command);
         free(cmd->command);
         pthread_mutex_destroy(&cmd->mutex);
         pthread_cond_destroy(&cmd->done);

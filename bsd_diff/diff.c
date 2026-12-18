@@ -325,12 +325,12 @@ diff_main(int argc, char **argv)
 		}
 	}
 	if (strcmp(argv[0], "-") == 0) {
-		fstat(STDIN_FILENO, &stb1);
+		fstat(fileno(thread_stdin), &stb1);
 		gotstdin = 1;
 	} else if (stat(argv[0], &stb1) != 0)
 		err(2, "%s", argv[0]);
 	if (strcmp(argv[1], "-") == 0) {
-		fstat(STDIN_FILENO, &stb2);
+		fstat(fileno(thread_stdin), &stb2);
 		gotstdin = 1;
 	} else if (stat(argv[1], &stb2) != 0)
 		err(2, "%s", argv[1]);
@@ -389,7 +389,7 @@ read_excludes_file(char *file)
 	size_t len;
 
 	if (strcmp(file, "-") == 0)
-		fp = stdin;
+		fp = thread_stdin;
 	else if ((fp = fopen(file, "r")) == NULL)
 		err(2, "%s", file);
 	while ((buf = fgetln(fp, &len)) != NULL) {

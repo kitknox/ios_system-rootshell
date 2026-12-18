@@ -74,12 +74,29 @@ static void	maclabel(void);
 static void	usage(void);
 struct passwd *who(char *);
 
-static int isgroups, iswhoami;
+static __thread int isgroups, iswhoami;
 
-#ifdef __APPLE__
-// SPI for 5235093
-// int32_t getgrouplist_2(const char *, gid_t, gid_t **);
-#endif
+/* Bound both lookups by the actual array. getgrouplist may report a
+ * required length larger than its capacity when it fails. */
+static int
+group_list(struct passwd *pw, gid_t groups[NGROUPS + 1])
+{
+	if (pw) {
+		int count = NGROUPS + 1;
+		int ids[NGROUPS + 1];
+		if (getgrouplist(pw->pw_name, pw->pw_gid, ids, &count) < 0 ||
+		    count < 0 || count > NGROUPS + 1)
+			errx(1, "unable to retrieve group list");
+		for (int i = 0; i < count; i++)
+			groups[i] = ids[i];
+		return count;
+	}
+	groups[0] = getgid();
+	int count = getgroups(NGROUPS, groups + 1);
+	if (count < 0)
+		err(1, "getgroups");
+	return count + 1;
+}
 
 int
 id_main(int argc, char *argv[])
@@ -288,20 +305,8 @@ id_print(struct passwd *pw, int use_ggl, int p_euid, int p_egid)
 	gid_t gid, egid, lastgid;
 	uid_t uid, euid;
 	int cnt, ngroups;
-#ifdef __APPLE__
-	gid_t *groups = NULL;
-#else
 	gid_t groups[NGROUPS + 1];
-#endif
 	const char *fmt;
-
-#ifdef __APPLE__
-	if (pw == NULL) {
-		pw = getpwuid(getuid());
-	}
-
-	use_ggl = 1;
-#endif
 
 	if (pw != NULL) {
 		uid = pw->pw_uid;
@@ -312,26 +317,7 @@ id_print(struct passwd *pw, int use_ggl, int p_euid, int p_egid)
 		gid = getgid();
 	}
 
-	if (use_ggl && pw != NULL) {
-#ifdef __APPLE__
-		// 5235093
-		// ngroups = getgrouplist_2(pw->pw_name, gid, &groups);
-#else
-		ngroups = NGROUPS + 1;
-		getgrouplist(pw->pw_name, gid, groups, &ngroups);
-#endif
-	}
-	else {
-#ifdef __APPLE__
-		groups = malloc((NGROUPS + 1) * sizeof(gid_t));
-#endif
-		ngroups = getgroups(NGROUPS + 1, groups);
-	}
-
-#ifdef __APPLE__
-	if (ngroups < 0)
-        warn("failed to retrieve group list");
-#endif
+	ngroups = group_list(use_ggl ? pw : NULL, groups);
 
 	if (pw != NULL)
 		fprintf(thread_stdout, "uid=%u(%s)", uid, pw->pw_name);
@@ -361,9 +347,6 @@ id_print(struct passwd *pw, int use_ggl, int p_euid, int p_egid)
 		lastgid = gid;
 	}
 	fprintf(thread_stdout, "\n");
-#ifdef __APPLE__
-	free(groups);
-#endif
 }
 
 #ifdef USE_BSM_AUDIT
@@ -401,34 +384,10 @@ group(struct passwd *pw, int nflag)
 {
 	struct group *gr;
 	int cnt, id, lastid, ngroups;
-#ifdef __APPLE__
-	gid_t *groups = NULL;
-#else
 	gid_t groups[NGROUPS + 1];
-#endif
 	const char *fmt;
 
-#ifdef __APPLE__
-	if (pw == NULL) {
-		pw = getpwuid(getuid());
-	}
-#endif
-
-	if (pw) {
-#ifdef __APPLE__
-		// 5235093
-		// ngroups = getgrouplist_2(pw->pw_name, pw->pw_gid, &groups);
-#else
-		ngroups = NGROUPS + 1;
-		(void) getgrouplist(pw->pw_name, pw->pw_gid, groups, &ngroups);
-#endif
-	} else {
-#ifdef __APPLE__
-		groups = malloc((NGROUPS + 1) * sizeof(gid_t));
-#endif
-		groups[0] = getgid();
-		ngroups = getgroups(NGROUPS, groups + 1) + 1;
-	}
+	ngroups = group_list(pw, groups);
 	fmt = nflag ? "%s" : "%u";
 	for (lastid = -1, cnt = 0; cnt < ngroups; ++cnt) {
 		if (lastid == (id = groups[cnt]))
@@ -447,9 +406,6 @@ group(struct passwd *pw, int nflag)
 		lastid = id;
 	}
 	(void)fprintf(thread_stdout, "\n");
-#ifdef __APPLE__
-	free(groups);
-#endif
 }
 
 void

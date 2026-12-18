@@ -47,6 +47,7 @@ static const char sccsid[] = "@(#)read.c	8.1 (Berkeley) 6/6/93";
 
 #include <err.h>
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -148,14 +149,18 @@ lines(FILE *fp, off_t off)
 	char *p, *sp;
 	int blen, cnt, recno, wrap;
 
-	if ((llines = malloc(off * sizeof(*llines))) == NULL)
-		err(1, "malloc");
-	bzero(llines, off * sizeof(*llines));
+	/* recno and the reverse traversal use signed int indices. */
+	if (off <= 0 || off > INT_MAX || (size_t)off > SIZE_MAX / sizeof(*llines))
+		errx(1, "invalid line count");
+	if ((llines = calloc((size_t)off, sizeof(*llines))) == NULL)
+		err(1, "calloc");
 	sp = NULL;
 	blen = cnt = recno = wrap = 0;
 	rc = 0;
 
 	while ((ch = getc(fp)) != EOF) {
+		if (cnt > INT_MAX - 1025)
+			errx(1, "line too long");
 		if (++cnt > blen) {
 			if ((sp = realloc(sp, blen += 1024)) == NULL)
 				err(1, "realloc");
@@ -184,6 +189,7 @@ lines(FILE *fp, off_t off)
 		goto done;
 	}
 	if (cnt) {
+		free(llines[recno].l);
 		llines[recno].l = sp;
 		sp = NULL;
 		llines[recno].len = cnt;

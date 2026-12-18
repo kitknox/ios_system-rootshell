@@ -123,6 +123,9 @@ make_tmp_file(const char *prefix)
 
 	if (asprintf(&name, "%s.XXXXXX", prefix) < 0)
 		err(2, "asprintf");
+	/* mkstemp bypasses the command open wrapper, including with -T. */
+	if (!ios_command_path_allowed(name))
+		err(2, "%s", name);
 	fd = mkstemp(name);
 	if (fd < 0)
 		err(2, "%s", name);

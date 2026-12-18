@@ -68,9 +68,9 @@ extern NSString* aliasedCommand(NSString* command); // if the command is aliased
 extern NSString* getoptString(NSString* command);
 extern NSString* operatesOn(NSString* command);
 extern void initializeEnvironment(void);
-extern int ios_setMiniRoot(NSString*);  // restricts operations to a certain hierarchy
-extern int ios_setMiniRootURL(NSURL*);  // restricts operations to a certain hierarchy
-extern int ios_setAllowedPaths(NSArray<NSString *> *paths);  // restricts operations to a certain hierarchy
+extern int ios_setMiniRoot(NSString*);  // navigation and checked opens only, no sandbox
+extern int ios_setMiniRootURL(NSURL*);  // navigation and checked opens only, no sandbox
+extern int ios_setAllowedPaths(NSArray<NSString *> *paths);  // navigation and checked opens only, no sandbox
 extern void ios_setBookmarkDictionaryName(NSString*);  // name of the dictionary in user preferences, holding the bookmarks.
 extern void ios_switchSession(const void* sessionid);
 extern void ios_closeSession(const void* sessionid);

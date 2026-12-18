@@ -53,6 +53,7 @@ static const char sccsid[] = "@(#)tail.c	8.1 (Berkeley) 6/6/93";
 
 #include <err.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -102,7 +103,14 @@ tail_main(int argc, char *argv[])
 #define	ARG(units, forward, backward) {					\
 	if (style)							\
 		usage();						\
-	off = strtoll(optarg, &p, 10) * (units);                        \
+	const char *digits = optarg + (*optarg == '-' || *optarg == '+'); \
+	if (*digits < '0' || *digits > '9')				\
+		errx(1, "illegal offset -- %s", optarg);		\
+	errno = 0;							\
+	off = strtoll(digits, &p, 10);					\
+	if (errno == ERANGE || off > LLONG_MAX / (units))		\
+		errx(1, "illegal offset -- %s", optarg);		\
+	off *= (units);							\
 	if (*p)								\
 		errx(1, "illegal offset -- %s", optarg);		\
 	switch(optarg[0]) {						\
@@ -111,9 +119,6 @@ tail_main(int argc, char *argv[])
 			off -= (units);					\
 			style = (forward);				\
 		break;							\
-	case '-':							\
-		off = -off;						\
-		/* FALLTHROUGH */					\
 	default:							\
 		style = (backward);					\
 		break;							\

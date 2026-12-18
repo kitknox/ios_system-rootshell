@@ -46,6 +46,7 @@ typedef struct _ios_cmd_node {
  *
  * Thread-safe: Uses thread-local streams
  */
+int ios_run_synchronously(const char *command);
 char* ios_expand_substitutions(const char* input);
 
 /**

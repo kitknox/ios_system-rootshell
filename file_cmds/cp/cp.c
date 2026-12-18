@@ -306,14 +306,7 @@ copy(char *argv[], enum op type, int fts_options)
 	int base = 0, dne, badcp, rval;
 	size_t nlen;
 	char *p, *target_mid;
-	mode_t mask, mode;
-
-	/*
-	 * Keep an inverted copy of the umask, for use in correcting
-	 * permissions on created directories when not using -p.
-	 */
-	mask = ~umask(0777);
-	umask(~mask);
+	mode_t mode;
 
     if ((ftsp = fts_open(argv, fts_options, NULL)) == NULL) {
 		err(1, "fts_open");
@@ -404,16 +397,17 @@ copy(char *argv[], enum op type, int fts_options)
 			p = &curr->fts_path[base];
 			nlen = curr->fts_pathlen - base;
 			target_mid = to.target_end;
-			if (*p != '/' && target_mid[-1] != '/')
-				*target_mid++ = '/';
-			*target_mid = 0;
-			if (target_mid - to.p_path + nlen >= PATH_MAX) {
-				warnx("%s%s: name too long (not copied)",
-                    to.p_path, p);
+			bool slash = *p != '/' && target_mid[-1] != '/';
+			size_t remaining = sizeof(to.p_path) - (target_mid - to.p_path);
+			if (remaining <= (size_t)slash || nlen >= remaining - slash) {
+				warnx("%.*s%s: name too long (not copied)",
+				    (int)(target_mid - to.p_path), to.p_path, p);
 				rval = 1;
 				continue;
 			}
-			(void)strncat(target_mid, p, nlen);
+			if (slash)
+				*target_mid++ = '/';
+			memcpy(target_mid, p, nlen);
 			to.p_end = target_mid + nlen;
 			*to.p_end = 0;
 			STRIP_TRAILING_SLASH(to);
@@ -449,13 +443,19 @@ copy(char *argv[], enum op type, int fts_options)
 					rval = 1;
 #endif /* __APPLE__ */
 			} else {
-				mode = curr->fts_statp->st_mode;
-				if ((mode & (S_ISUID | S_ISGID | S_ISTXT)) ||
-				    ((mode | S_IRWXU) & mask) != (mode & mask))
-					if (chmod(to.p_path, mode & mask) != 0){
-						warn("chmod: %s", to.p_path);
-						rval = 1;
-					}
+				/* mkdir already applied the process umask. Remove the
+				 * temporary owner bits without changing the host mask. */
+				if (lstat(to.p_path, &to_stat) || !S_ISDIR(to_stat.st_mode)) {
+					warnx("%s: cannot inspect copied directory", to.p_path);
+					rval = 1;
+					continue;
+				}
+				mode = curr->fts_statp->st_mode & (to_stat.st_mode | S_ISUID | S_ISGID | S_ISTXT);
+				if ((to_stat.st_mode & ALLPERMS) != (mode & ALLPERMS) &&
+				    chmod(to.p_path, mode & ALLPERMS) != 0) {
+					warn("chmod: %s", to.p_path);
+					rval = 1;
+				}
 			}
 			continue;
 		}

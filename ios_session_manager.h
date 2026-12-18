@@ -27,6 +27,8 @@ typedef struct _ios_session_ref ios_session_ref_t;
  * Session parameters structure with thread-safety additions
  */
 typedef struct _sessionParameters {
+    struct ios_env *environment;
+    void *aliases; // retained per-session NSMutableDictionary
     // Original fields
     bool isMainThread;
     char currentDir[MAXPATHLEN];
@@ -40,7 +42,7 @@ typedef struct _sessionParameters {
     FILE* stderr;
     FILE* tty;
     const void* context;
-    int global_errno;
+    _Atomic(int) global_errno;
     int numCommandsAllocated;
     int numCommand;
     char** commandName;
