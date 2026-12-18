@@ -51,7 +51,7 @@ __used static const char rcsid[] =
 #include "extern.h"
 #endif
 
-static int	  skipvfs;
+static __thread int	  skipvfs;
 
 int checkvfsname(const char *, const char **);
 const char **makevfslist(const char *);

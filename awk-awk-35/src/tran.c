@@ -684,7 +684,7 @@ const char *flags2str(int flags)
 		{ "CONVO", CONVO },
 		{ NULL, 0 }
 	};
-	static char buf[100];
+	static __thread char buf[100];
 	int i;
 	char *cp = buf;
 

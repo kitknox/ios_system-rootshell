@@ -102,7 +102,7 @@ unsigned __thread int	 dpatterns, dpattern_sz;
 __thread struct epat	*dpattern, *fpattern;
 
 /* For regex errors  */
-char	 re_error[RE_ERROR_BUF + 1];
+__thread char	 re_error[RE_ERROR_BUF + 1];
 
 /* Command-line flags */
 __thread unsigned long long Aflag;	/* -A x: print x lines trailing each match */
@@ -155,11 +155,10 @@ static inline const char	*init_color(const char *);
 
 /* Housekeeping */
 __thread bool	 first = true;	/* flag whether we are processing the first match */
-__thread bool	 prev;		/* flag whether or not the previous line matched */
 __thread int	 tail;		/* lines left to print */
 __thread bool	 file_err;	/* file reading error */
 
-static char* progname;
+static __thread char* progname;
 
 /*
  * Prints usage information and returns 2.

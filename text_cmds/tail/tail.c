@@ -61,10 +61,10 @@ static const char sccsid[] = "@(#)tail.c	8.1 (Berkeley) 6/6/93";
 #include "extern.h"
 #include "ios_error.h"
 
-int Fflag, fflag, tail_qflag, rflag, rval, no_files;
-const char *tail_fname;
+__thread int Fflag, fflag, tail_qflag, rflag, rval, no_files;
+__thread const char *tail_fname;
 
-file_info_t *files;
+__thread file_info_t *files;
 
 static void obsolete(char **);
 static void usage(void);

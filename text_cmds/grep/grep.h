@@ -126,7 +126,7 @@ extern __thread char	*label;
 extern __thread const char *color;
 extern __thread int	 binbehave, devbehave, dirbehave, filebehave, grepbehave, linkbehave;
 
-extern __thread bool	 file_err, first, matchall, prev;
+extern __thread bool	 file_err, first, matchall;
 extern __thread int	 tail;
 extern __thread unsigned int dpatterns, fpatterns, patterns;
 extern __thread struct pat *pattern;
@@ -138,7 +138,7 @@ extern __thread fastmatch_t *fg_pattern;
 
 /* For regex errors  */
 #define RE_ERROR_BUF	512
-extern char	 re_error[RE_ERROR_BUF + 1];	/* Seems big enough */
+extern __thread char	 re_error[RE_ERROR_BUF + 1];	/* Seems big enough */
 
 /* util.c */
 bool	 file_matching(const char *fname);

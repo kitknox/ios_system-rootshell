@@ -64,17 +64,17 @@ __FBSDID("$FreeBSD$");
 #include "find.h"
 #include "ios_error.h"
 
-time_t now;			/* time find was run */
-int dotfd;			/* starting directory */
-int ftsoptions;			/* options for the ftsopen(3) call */
-int ignore_readdir_race;	/* ignore readdir race */
-int isdepth;			/* do directories on post-order visit */
-int isoutput;			/* user specified output operator */
-int issort;         		/* do hierarchies in lexicographical order */
-int isxargs;			/* don't permit xargs delimiting chars */
-int mindepth = -1, maxdepth = -1; /* minimum and maximum depth */
-int regexp_flags = REG_BASIC;	/* use the "basic" regexp by default*/
-int exitstatus;
+__thread time_t now;			/* time find was run */
+__thread int dotfd;			/* starting directory */
+__thread int ftsoptions;			/* options for the ftsopen(3) call */
+__thread int ignore_readdir_race;	/* ignore readdir race */
+__thread int isdepth;			/* do directories on post-order visit */
+__thread int isoutput;			/* user specified output operator */
+__thread int issort;         		/* do hierarchies in lexicographical order */
+__thread int isxargs;			/* don't permit xargs delimiting chars */
+__thread int mindepth = -1, maxdepth = -1; /* minimum and maximum depth */
+__thread int regexp_flags = REG_BASIC;	/* use the "basic" regexp by default*/
+__thread int exitstatus;
 
 static void usage(void);
 

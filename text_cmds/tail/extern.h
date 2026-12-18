@@ -72,5 +72,5 @@ void oerr(void);
 int mapprint(struct mapinfo *, off_t, off_t);
 int maparound(struct mapinfo *, off_t);
 
-extern int Fflag, fflag, tail_qflag, rflag, rval, no_files;
-extern const char *tail_fname;
+extern __thread int Fflag, fflag, tail_qflag, rflag, rval, no_files;
+extern __thread const char *tail_fname;

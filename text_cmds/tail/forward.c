@@ -74,11 +74,11 @@ static int wait_for_follow_event(int *);
 #define USE_KQUEUE	1
 #define ADD_EVENTS	2
 
-struct kevent *ev;
-int action = USE_SLEEP;
-int kq;
+__thread struct kevent *ev;
+__thread int action = USE_SLEEP;
+__thread int kq;
 
-static const file_info_t *last;
+static __thread const file_info_t *last;
 
 static int
 tail_cancel_requested(void)

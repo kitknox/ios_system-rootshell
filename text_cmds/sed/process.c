@@ -60,7 +60,7 @@ static const char sccsid[] = "@(#)process.c	8.6 (Berkeley) 4/20/94";
 #include "extern.h"
 #include "ios_error.h"
 
-static SPACE HS, PS, SS, YS;
+static __thread SPACE HS, PS, SS, YS;
 #define	pd		PS.deleted
 #define	ps		PS.space
 #define	psl		PS.len
@@ -76,17 +76,28 @@ static void		 regsub(SPACE *, char *, char *);
 static int		 substitute(struct s_command *);
 
 __thread struct s_appends *appends;	/* Array of pointers to strings to append. */
-static int appendx;		/* Index into appends array. */
+static __thread int appendx;		/* Index into appends array. */
 __thread int appendnum;			/* Size of appends array. */
 
-static int lastaddr;		/* Set by applies if last address of a range. */
-static int sdone;		/* If any substitutes since last line input. */
+static __thread int lastaddr;		/* Set by applies if last address of a range. */
+static __thread int sdone;		/* If any substitutes since last line input. */
 				/* Iov structure for 'w' commands. */
-static regex_t *defpreg;
+static __thread regex_t *defpreg;
 __thread size_t maxnsub;
 __thread regmatch_t *match;
 
 #define OUT(s) { fwrite(s, sizeof(u_char), psl, outfile); fputc('\n', outfile); }
+
+void
+free_spaces(void)
+{
+	free(HS.back);
+	free(PS.back);
+	free(SS.back);
+	free(YS.back);
+	free(appends);
+	free(match);
+}
 
 void
 process(void)
@@ -172,14 +183,14 @@ redirect:
 					OUT(ps)
 				flush_appends();
 				if (!mf_fgets(&PS, REPLACE))
-					exit(0);
+					return;
 				pd = 0;
 				break;
 			case 'N':
 				flush_appends();
 				cspace(&PS, "\n", 1, 0);
 				if (!mf_fgets(&PS, 0))
-					exit(0);
+					return;
 				break;
 			case 'p':
 				if (pd)
@@ -202,8 +213,9 @@ redirect:
 				if (!sed_nflag && !pd)
 					OUT(ps)
 				flush_appends();
-				lseek(fileno(thread_stdin), ftell(thread_stdin), SEEK_SET);
-				exit(0);
+				if (infile == thread_stdin)
+					lseek(fileno(thread_stdin), ftell(thread_stdin), SEEK_SET);
+				return;
 			case 'r':
 				if (appendx >= appendnum)
 					if ((appends = realloc(appends,
@@ -528,7 +540,7 @@ lputs(char *s, size_t len)
 	int c, col, width;
 	char *p;
 	struct winsize win;
-	static int termwidth = -1;
+	static __thread int termwidth = -1;
 	size_t clen, i;
 	wchar_t wc;
 	mbstate_t mbs;

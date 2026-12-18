@@ -47,7 +47,6 @@ static char sccsid[] = "@(#)wc.c	8.1 (Berkeley) 6/6/93";
 __FBSDID("$FreeBSD: src/usr.bin/wc/wc.c,v 1.21 2004/12/27 22:27:56 josef Exp $");
 
 #include <sys/param.h>
-#include <sys/mount.h>
 #include <sys/stat.h>
 
 #include <ctype.h>
@@ -64,13 +63,11 @@ __FBSDID("$FreeBSD: src/usr.bin/wc/wc.c,v 1.21 2004/12/27 22:27:56 josef Exp $")
 #include <wctype.h>
 #include "ios_error.h"
 
-/* We allocte this much memory statically, and use it as a fallback for
-  malloc failure, or statfs failure.  So it should be small, but not
-  "too small" */
-#define SMALL_BUF_SIZE (1024 * 8)
+/* A bounded worker buffer needs no heap cache across input files. */
+#define WC_BUF_SIZE (64 * 1024)
 
-static uintmax_t tlinect, twordct, tcharct;
-static int doline, doword, dochar, domulti;
+static __thread uintmax_t tlinect, twordct, tcharct;
+static __thread int doline, doword, dochar, domulti;
 
 static int	cnt(const char *);
 static void	usage(void);
@@ -146,16 +143,12 @@ static int
 cnt(const char *file)
 {
 	struct stat sb;
-	struct statfs fsb;
 	uintmax_t linect, wordct, charct;
 	int fd, len, warned;
-	int stat_ret;
 	size_t clen;
 	short gotsp;
 	u_char *p;
-	static u_char small_buf[SMALL_BUF_SIZE];
-	static u_char *buf = small_buf;
-	static off_t buf_size = SMALL_BUF_SIZE;
+	static __thread u_char buf[WC_BUF_SIZE];
 	wchar_t wch;
 	mbstate_t mbs;
 
@@ -170,21 +163,6 @@ cnt(const char *file)
 		}
 	}
 
-	if (fstatfs(fd, &fsb)) {
-	    fsb.f_iosize = SMALL_BUF_SIZE;
-	}
-	if (fsb.f_iosize != buf_size) {
-	    if (buf != small_buf) {
-		free(buf);
-	    }
-	    if (fsb.f_iosize == SMALL_BUF_SIZE || !(buf = malloc(fsb.f_iosize))) {
-		buf = small_buf;
-		buf_size = SMALL_BUF_SIZE;
-	    } else {
-		buf_size = fsb.f_iosize;
-	    }
-	}
-
 	if (doword || (domulti && MB_CUR_MAX != 1))
 		goto word;
 	/*
@@ -193,10 +171,11 @@ cnt(const char *file)
 	 * logic.
 	 */
 	if (doline) {
-        while ((len = read(fd, buf, buf_size))) {
+        while ((len = read(fd, buf, sizeof(buf)))) {
 			if (len == -1) {
                 warn("%s: read", file);
-				(void)close(fd);
+				if (fd != fileno(thread_stdin))
+					(void)close(fd);
 				return (1);
 			}
 			charct += len;
@@ -210,7 +189,8 @@ cnt(const char *file)
 			tcharct += charct;
 			(void)fprintf(thread_stdout, " %7ju", charct);
 		}
-		(void)close(fd);
+		if (fd != fileno(thread_stdin))
+			(void)close(fd);
 		return (0);
 	}
 	/*
@@ -220,13 +200,15 @@ cnt(const char *file)
 	if (dochar || domulti) {
 		if (fstat(fd, &sb)) {
             warn("%s: fstat", file);
-			(void)close(fd);
+			if (fd != fileno(thread_stdin))
+				(void)close(fd);
 			return (1);
 		}
 		if (S_ISREG(sb.st_mode)) {
 			(void)fprintf(thread_stdout, " %7lld", (long long)sb.st_size);
 			tcharct += sb.st_size;
-			(void)close(fd);
+			if (fd != fileno(thread_stdin))
+				(void)close(fd);
 			return (0);
 		}
 	}
@@ -235,10 +217,11 @@ cnt(const char *file)
 word:	gotsp = 1;
 	warned = 0;
 	memset(&mbs, 0, sizeof(mbs));
-	while ((len = read(fd, buf, buf_size)) != 0) {
+	while ((len = read(fd, buf, sizeof(buf))) != 0) {
 		if (len == -1) {
             warn("%s: read", file);
-			(void)close(fd);
+			if (fd != fileno(thread_stdin))
+				(void)close(fd);
 			return (1);
 		}
 		p = buf;
@@ -288,7 +271,8 @@ word:	gotsp = 1;
 		tcharct += charct;
 		(void)fprintf(thread_stdout, " %7ju", charct);
 	}
-	(void)close(fd);
+	if (fd != fileno(thread_stdin))
+		(void)close(fd);
 	return (0);
 }
 

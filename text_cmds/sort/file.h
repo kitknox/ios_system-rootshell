@@ -74,25 +74,25 @@ struct file_list
 
 /**/
 
-extern unsigned long long free_memory;
-extern unsigned long long available_free_memory;
+extern __thread unsigned long long free_memory;
+extern __thread unsigned long long available_free_memory;
 
 /* Are we using mmap ? */
-extern bool use_mmap;
+extern __thread bool use_mmap;
 
 /* temporary file dir */
 
-extern const char *tmpdir;
+extern __thread const char *tmpdir;
 
 /*
  * Max number of simultaneously open files (including the output file).
  */
-extern size_t max_open_files;
+extern __thread size_t max_open_files;
 
 /*
  * Compress program
  */
-extern const char* compress_program;
+extern __thread const char* compress_program;
 
 /* funcs */
 
@@ -100,10 +100,10 @@ struct file_reader *file_reader_init(const char *fsrc);
 struct bwstring *file_reader_readline(struct file_reader *fr);
 void file_reader_free(struct file_reader *fr);
 
-void init_tmp_files(void);
+char *make_tmp_file(const char *prefix);
 void clear_tmp_files(void);
 char *new_tmp_file_name(void);
-void tmp_file_atexit(const char *tmp_file);
+void forget_tmp_file(const char *fn);
 
 void file_list_init(struct file_list *fl, bool tmp);
 void file_list_add(struct file_list *fl, char *fn, bool allocate);

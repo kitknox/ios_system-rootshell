@@ -42,10 +42,10 @@ __FBSDID("$FreeBSD: head/usr.bin/sort/bwstring.c 298089 2016-04-15 22:31:22Z pfg
 #include "sort.h"
 #include "ios_error.h"
 
-bool byte_sort;
+__thread bool byte_sort;
 
-static wchar_t **wmonths;
-static unsigned char **cmonths;
+static __thread wchar_t **wmonths;
+static __thread unsigned char **cmonths;
 
 /* initialise months */
 

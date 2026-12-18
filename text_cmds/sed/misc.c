@@ -61,7 +61,7 @@ static const char sccsid[] = "@(#)misc.c	8.1 (Berkeley) 6/6/93";
 char *
 strregerror(int errcode, regex_t *preg)
 {
-	static char *oe;
+	static __thread char *oe;
 	size_t s;
 
 	if (oe != NULL)

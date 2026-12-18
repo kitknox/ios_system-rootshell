@@ -175,7 +175,7 @@ struct cand {
 	int	pred;
 };
 
-static struct line {
+static __thread struct line {
 	int	serial;
 	int	value;
 } *file[2];
@@ -222,30 +222,30 @@ static int	 files_differ(FILE *, FILE *, int);
 static char	*match_function(const long *, int, FILE *);
 static char	*preadline(int, size_t, off_t);
 
-static int  *J;			/* will be overlaid on class */
-static int  *class;		/* will be overlaid on file[0] */
-static int  *klist;		/* will be overlaid on file[0] after class */
-static int  *member;		/* will be overlaid on file[1] */
-static int   clen;
-static int   inifdef;		/* whether or not we are in a #ifdef block */
-static int   len[2];
-static int   pref, suff;	/* length of prefix and suffix */
-static int   slen[2];
-static int   anychange;
-static long *ixnew;		/* will be overlaid on file[1] */
-static long *ixold;		/* will be overlaid on klist */
-static struct cand *clist;	/* merely a free storage pot for candidates */
-static int   clistlen;		/* the length of clist */
-static struct line *sfile[2];	/* shortened by pruning common prefix/suffix */
-static int (*chrtran)(int);	/* translation table for case-folding */
-static struct context_vec *context_vec_start;
-static struct context_vec *context_vec_end;
-static struct context_vec *context_vec_ptr;
+static __thread int  *J;			/* will be overlaid on class */
+static __thread int  *class;		/* will be overlaid on file[0] */
+static __thread int  *klist;		/* will be overlaid on file[0] after class */
+static __thread int  *member;		/* will be overlaid on file[1] */
+static __thread int   clen;
+static __thread int   inifdef;		/* whether or not we are in a #ifdef block */
+static __thread int   len[2];
+static __thread int   pref, suff;	/* length of prefix and suffix */
+static __thread int   slen[2];
+static __thread int   anychange;
+static __thread long *ixnew;		/* will be overlaid on file[1] */
+static __thread long *ixold;		/* will be overlaid on klist */
+static __thread struct cand *clist;	/* merely a free storage pot for candidates */
+static __thread int   clistlen;		/* the length of clist */
+static __thread struct line *sfile[2];	/* shortened by pruning common prefix/suffix */
+static __thread int (*chrtran)(int);	/* translation table for case-folding */
+static __thread struct context_vec *context_vec_start;
+static __thread struct context_vec *context_vec_end;
+static __thread struct context_vec *context_vec_ptr;
 
 #define FUNCTION_CONTEXT_SIZE	55
-static char lastbuf[FUNCTION_CONTEXT_SIZE];
-static int lastline;
-static int lastmatchline;
+static __thread char lastbuf[FUNCTION_CONTEXT_SIZE];
+static __thread int lastline;
+static __thread int lastmatchline;
 
 static int
 clow2low(int c)

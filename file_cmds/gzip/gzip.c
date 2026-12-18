@@ -51,6 +51,7 @@ __FBSDID("$FreeBSD: head/usr.bin/gzip/gzip.c 290073 2015-10-27 21:26:05Z delphij
 #include <sys/time.h>
 
 #include <inttypes.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <string.h>
@@ -141,7 +142,7 @@ typedef struct {
     int		ziplen;
     const char	*normal;	/* for unzip - must not be longer than zipped */
 } suffixes_t;
-static suffixes_t suffixes[] = {
+static __thread suffixes_t suffixes[] = {
 #define	SUFFIX(Z, N) {Z, sizeof Z - 1, N}
 	SUFFIX(GZ_SUFFIX,	""),	/* Overwritten by -S .xxx */
 #ifndef SMALL
@@ -203,32 +204,31 @@ static	const char	gzip_copyright[] = \
 "   SUCH DAMAGE.";
 #endif
 
-static	int	cflag;			/* stdout mode */
-static	int	dflag;			/* decompress mode */
-static	int	lflag;			/* list mode */
-static	int	numflag = 6;		/* gzip -1..-9 value */
+static	__thread int	cflag;			/* stdout mode */
+static	__thread int	dflag;			/* decompress mode */
+static	__thread int	lflag;			/* list mode */
+static	__thread int	numflag = 6;		/* gzip -1..-9 value */
 
 #ifndef SMALL
-static	int	fflag;			/* force mode */
-static	int	kflag;			/* don't delete input files */
-static	int	nflag;			/* don't save name/timestamp */
-static	int	Nflag;			/* don't restore name/timestamp */
-static	int	qflag;			/* quiet mode */
-static	int	rflag;			/* recursive mode */
-static	int	tflag;			/* test */
-static	int	vflag;			/* verbose mode */
-static	const char *remove_file = NULL;	/* file to be removed upon SIGINT */
+static	__thread int	fflag;			/* force mode */
+static	__thread int	kflag;			/* don't delete input files */
+static	__thread int	nflag;			/* don't save name/timestamp */
+static	__thread int	Nflag;			/* don't restore name/timestamp */
+static	__thread int	qflag;			/* quiet mode */
+static	__thread int	rflag;			/* recursive mode */
+static	__thread int	tflag;			/* test */
+static	__thread int	vflag;			/* verbose mode */
 #else
 #define		qflag	0
 #define		tflag	0
 #endif
 
-static	int	exit_value = 0;		/* exit value */
+static	__thread int	exit_value = 0;		/* exit value */
 
-static	char	*infile;		/* name of file coming in */
+static	__thread char	*infile;		/* name of file coming in */
 
 #ifdef __APPLE__
-static	bool	zcat;
+static	__thread bool	zcat;
 #endif
 
 static	void	maybe_err(const char *fmt, ...) __printflike(1, 2) ; // __dead2;
@@ -244,8 +244,8 @@ static	enum filetype file_gettype(u_char *);
 #endif
 static	off_t	gz_compress(int, int, off_t *, const char *, uint32_t);
 static	off_t	gz_uncompress(int, int, char *, size_t, off_t *, const char *);
-static	off_t	file_compress(char *, char *, size_t);
-static	off_t	file_uncompress(char *, char *, size_t);
+static	off_t	file_compress(char *, char *, size_t, const char **);
+static	off_t	file_uncompress(char *, char *, size_t, const char **);
 static	void	handle_pathname(char *);
 static	void	handle_file(char *, struct stat *);
 static	void	handle_stdin(void);
@@ -256,7 +256,6 @@ static	void	usage(void) ; // __dead2;
 static	void	display_version(void) ; // __dead2;
 #ifndef SMALL
 static	void	display_license(void);
-static	void	sigint_handler(int);
 #endif
 static	const suffixes_t *check_suffix(char *, int);
 static	ssize_t	read_retry(int, void *, size_t);
@@ -342,7 +341,6 @@ gzip_main(int argc, char **argv)
 #ifndef SMALL
 	if ((gzip = getenv("GZIP")) != NULL)
 		prepend_gzip(gzip, &argc, &argv);
-	signal(SIGINT, sigint_handler);
 #endif
 
 	/*
@@ -1236,14 +1234,6 @@ unlink_input(const char *file, const struct stat *sb)
 	unlink(file);
 }
 
-static void
-sigint_handler(int signo __unused)
-{
-
-	if (remove_file != NULL)
-		unlink(remove_file);
-	_exit(2);
-}
 #endif
 
 static const suffixes_t *
@@ -1293,7 +1283,7 @@ clear_type_and_creator(int fd)
  * original.
  */
 static off_t
-file_compress(char *file, char *outfile, size_t outsize)
+file_compress(char *file, char *outfile, size_t outsize, const char **pending)
 {
 	int in;
 	int out;
@@ -1355,11 +1345,11 @@ file_compress(char *file, char *outfile, size_t outsize)
 		out = open(outfile, O_WRONLY | O_CREAT | O_EXCL, 0600);
 		if (out == -1) {
 			maybe_warn("could not create output: %s", outfile);
-			fclose(thread_stdin);
+			close(in);
 			return (-1);
 		}
 #ifndef SMALL
-		remove_file = outfile;
+		*pending = outfile;
 #endif
 	} else
 		out = fileno(thread_stdout);
@@ -1377,10 +1367,17 @@ file_compress(char *file, char *outfile, size_t outsize)
 	 * We only blow away the file if we can stat the output and it
 	 * has the expected size.
 	 */
-	if (cflag != 0)
+	if (cflag != 0) {
+#ifdef __APPLE__
+		close(in);
+#endif
 		return (insize == -1 ? -1 : size);
+	}
 
 #ifndef SMALL
+	/* A cancelled read may leave an apparently valid output size. */
+	if (insize < 0 || size < 0 || ios_sessionCancelRequested())
+		goto bad_outfile;
 	if (fstat(out, &osb) != 0) {
 		maybe_warn("couldn't stat: %s", outfile);
 		goto bad_outfile;
@@ -1397,13 +1394,15 @@ file_compress(char *file, char *outfile, size_t outsize)
 	clear_type_and_creator(out);
 #endif /* __APPLE__ */
 	copymodes(out, &isb, outfile);
-	remove_file = NULL;
 #endif
 #ifdef __APPLE__
 	(void)close(in);
 #endif /* __APPLE__ */
-	if (close(out) == -1)
+	if (close(out) == -1) {
 		maybe_warn("couldn't close output");
+		return (-1);
+	}
+	*pending = NULL;
 
 	/* output is good, ok to delete input */
 	unlink_input(file, &isb);
@@ -1411,18 +1410,20 @@ file_compress(char *file, char *outfile, size_t outsize)
 
 #ifndef SMALL
     bad_outfile:
+#ifdef __APPLE__
+	close(in);
+#endif
 	if (close(out) == -1)
 		maybe_warn("couldn't close output");
 
 	maybe_warnx("leaving original %s", file);
-	unlink(outfile);
-	return (size);
+	return (-1);
 #endif
 }
 
 /* uncompress the given file and remove the original */
 static off_t
-file_uncompress(char *file, char *outfile, size_t outsize)
+file_uncompress(char *file, char *outfile, size_t outsize, const char **pending)
 {
 	struct stat isb, osb;
 	off_t size;
@@ -1549,7 +1550,7 @@ file_uncompress(char *file, char *outfile, size_t outsize)
 			goto lose;
 		}
 #ifndef SMALL
-		remove_file = outfile;
+		*pending = outfile;
 #endif
 	} else
 		zfd = fileno(thread_stdout);
@@ -1593,12 +1594,11 @@ file_uncompress(char *file, char *outfile, size_t outsize)
 		/* need to fclose() if ferror() is true... */
 		if (ferror(in) | fclose(in)) {
 			maybe_warn("failed infile fclose");
-			unlink(outfile);
 			(void)fclose(out);
+			goto lose;
 		}
 		if (fclose(out) != 0) {
 			maybe_warn("failed outfile fclose");
-			unlink(outfile);
 			goto lose;
 		}
 		break;
@@ -1652,9 +1652,7 @@ file_uncompress(char *file, char *outfile, size_t outsize)
 	if (zfd != fileno(thread_stdout) && close(zfd) != 0)
 		maybe_warn("couldn't close output");
 
-	if (size == -1) {
-		if (cflag == 0)
-			unlink(outfile);
+	if (size == -1 || ios_sessionCancelRequested()) {
 		maybe_warnx("%s: uncompress failed", file);
 		return -1;
 	}
@@ -1691,12 +1689,11 @@ file_uncompress(char *file, char *outfile, size_t outsize)
 		maybe_warnx("stat gave different size: %ju != %ju (leaving original)",
 		    (uintmax_t)size, (uintmax_t)osb.st_size);
 		close(ofd);
-		unlink(outfile);
 		return -1;
 	}
 #ifndef SMALL
 	copymodes(ofd, &isb, outfile);
-	remove_file = NULL;
+	*pending = NULL;
 #endif
 	close(ofd);
 	unlink_input(file, &isb);
@@ -1708,7 +1705,7 @@ file_uncompress(char *file, char *outfile, size_t outsize)
 	if (fd != -1)
 		close(fd);
 	if (zfd != -1 && zfd != fileno(thread_stdout))
-		close(fd);
+		close(zfd);
 	return -1;
 }
 
@@ -1970,16 +1967,29 @@ out:
 		free(s);
 }
 
+/* Cancellation belongs to this worker. Never install a process-wide
+ * handler that can outlive the stack holding the output path. */
+static void
+discard_partial_output(void *arg)
+{
+	const char *path = *(const char **)arg;
+	if (path != NULL)
+		unlink(path);
+}
+
 /* compress/decompress a file */
 static void
 handle_file(char *file, struct stat *sbp)
 {
 	off_t usize, gsize;
 	char	outfile[PATH_MAX];
+	const char *pending = NULL;
 
 	infile = file;
 	if (dflag) {
-		usize = file_uncompress(file, outfile, sizeof(outfile));
+		pthread_cleanup_push(discard_partial_output, &pending);
+		usize = file_uncompress(file, outfile, sizeof(outfile), &pending);
+		pthread_cleanup_pop(1);
 #ifndef SMALL
 		if (vflag && tflag)
 			print_test(file, usize != -1);
@@ -1988,7 +1998,9 @@ handle_file(char *file, struct stat *sbp)
 			return;
 		gsize = sbp->st_size;
 	} else {
-		gsize = file_compress(file, outfile, sizeof(outfile));
+		pthread_cleanup_push(discard_partial_output, &pending);
+		gsize = file_compress(file, outfile, sizeof(outfile), &pending);
+		pthread_cleanup_pop(1);
 		if (gsize == -1)
 			return;
 		usize = sbp->st_size;
@@ -2111,9 +2123,9 @@ print_test(const char *file, int ok)
 static void
 print_list(int fd, off_t out, const char *outfile, time_t ts)
 {
-	static int first = 1;
+	static __thread int first = 1;
 #ifndef SMALL
-	static off_t in_tot, out_tot;
+	static __thread off_t in_tot, out_tot;
 	uint32_t crc = 0;
 #endif
 	off_t in = 0, rv;

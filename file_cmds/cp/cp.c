@@ -87,15 +87,14 @@ __FBSDID("$FreeBSD: src/bin/cp/cp.c,v 1.52 2005/09/05 04:36:08 csjp Exp $");
                 *--(p).p_end = 0;					\
 }
 
-static char emptystring[] = "";
 
-PATH_T to = { to.p_path, emptystring, "" };
+__thread PATH_T to;
 
 __thread int cp_fflag, cp_iflag, cp_nflag, cp_pflag, cp_vflag;
 #ifdef __APPLE__
 __thread int Xflag;
 #endif /* __APPLE__ */
-static int Rflag, rflag;
+static __thread int Rflag, rflag;
 __thread int cp_cflag = 0;
 volatile __thread sig_atomic_t info;
 

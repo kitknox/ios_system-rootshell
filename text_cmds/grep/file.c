@@ -285,7 +285,6 @@ grep_open(const char *path)
 			fsiz = st.st_size;
 			buffer = mmap(NULL, fsiz, PROT_READ, flags,
 			     f->fd, (off_t)0);
-            fprintf(thread_stderr, "Read buffer: %s\n", buffer);
 			if (buffer == MAP_FAILED)
 				filebehave = FILE_STDIO;
 			else {
@@ -320,7 +319,7 @@ grep_open(const char *path)
 	return (f);
 
 error2:
-	close(f->fd);
+	grep_close(f);
 error1:
 	free(f);
 	return (NULL);
@@ -333,14 +332,16 @@ void
 grep_close(struct file *f)
 {
 
-	close(f->fd);
+	if (f->fd != fileno(thread_stdin))
+		close(f->fd);
 
 	/* Reset read buffer and line buffer */
 	if (filebehave == FILE_MMAP) {
 		munmap(buffer, fsiz);
-		buffer = NULL;
+	} else if (buffer != MAP_FAILED) {
+		free(buffer);
 	}
-	bufpos = buffer;
+	buffer = bufpos = NULL;
 	bufrem = 0;
 
 	free(lnbuf);

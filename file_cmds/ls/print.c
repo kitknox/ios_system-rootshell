@@ -120,7 +120,7 @@ typedef enum Colors {
 static const char *defcolors = "exfxcxdxbxegedabagacad";
 
 /* colors for file types */
-static struct {
+static __thread struct {
 	int	num[2];
 	int	bold;
 } colors[C_NUMCOLORS];
@@ -632,8 +632,7 @@ void
 printcol(DISPLAY *dp)
 {
 	extern __thread int termwidth;
-	static FTSENT **array;
-	static int lastentries = -1;
+	FTSENT **array;
 	FTSENT *p;
 	int base;
 	int chcnt;
@@ -656,15 +655,12 @@ printcol(DISPLAY *dp)
 	 * Have to do random access in the linked list -- build a table
 	 * of pointers.
 	 */
-	if ((lastentries == -1) || (dp->entries > lastentries)) {
-		lastentries = dp->entries;
-		if ((array = realloc(array, dp->entries * sizeof(FTSENT *))) == NULL) {
-			warn(NULL);
-			printscol(dp);
-			return;
-		}
+	array = calloc(dp->entries, sizeof(*array));
+	if (array == NULL) {
+		warn(NULL);
+		printscol(dp);
+		return;
 	}
-	memset(array, 0, dp->entries * sizeof(FTSENT *));
 	for (p = dp->list, num = 0; p; p = p->fts_link)
 		if (p->fts_number != NO_PRINT)
 			array[num++] = p;
@@ -679,6 +675,7 @@ printcol(DISPLAY *dp)
 
 	colwidth = (colwidth + tabwidth) & ~(tabwidth - 1);
 	if (termwidth < 2 * colwidth) {
+		free(array);
 		printscol(dp);
 		return;
 	}
@@ -716,6 +713,7 @@ printcol(DISPLAY *dp)
 		}
 		(void)putchar('\n');
 	}
+	free(array);
 }
 
 /*

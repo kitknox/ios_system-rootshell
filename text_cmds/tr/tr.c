@@ -65,23 +65,8 @@ static const char sccsid[] = "@(#)tr.c	8.2 (Berkeley) 5/4/95";
 #include "ios_error.h"
 #include <errno.h>
 
-STR s1 = { STRING1, NORMAL, 0, OOBCH, 0, { 0, OOBCH }, NULL, NULL };
-STR s2 = { STRING2, NORMAL, 0, OOBCH, 0, { 0, OOBCH }, NULL, NULL };
-
 static struct cset *setup(char *, STR *, int, int);
 static void usage(void);
-
-static void initSTR(STR* s) {
-    s->which = STRING1;
-    s->state = NORMAL;
-    s->cnt = 0;
-    s->lastch = OOBCH;
-    s->cclass = 0;
-    s->equiv[0] = 0;
-    s->equiv[1] = OOBCH;
-    if (s->set != NULL) { free(s->set); s->set = NULL; }
-    s->str = NULL;
-}
 
 static void csnode_free(struct csnode *c) {
     if (c == NULL) return;
@@ -127,16 +112,15 @@ static void cmap_free(struct cmap *m)
 int
 tr_main(int argc, char **argv)
 {
-	static int carray[NCHARS_SB];
+	STR s1 = { .which = STRING1, .state = NORMAL, .lastch = OOBCH, .equiv = { 0, OOBCH } };
+	STR s2 = { .which = STRING2, .state = NORMAL, .lastch = OOBCH, .equiv = { 0, OOBCH } };
+	int carray[NCHARS_SB];
 	struct cmap *map;
 	struct cset *delete , *squeeze;
 	int n, *p;
 	int Cflag, cflag, dflag, sflag, isstring2;
 	wint_t ch, cnt, lastch;
     
-    // iOS: reinitialize parameters:
-    initSTR(&s1); initSTR(&s2); s2.which = STRING2;
-
 	(void)setlocale(LC_ALL, "");
 
 	Cflag = cflag = dflag = sflag = 0;
@@ -413,8 +397,7 @@ endloop:
     }
     cset_free(squeeze);
     cmap_free(map);
-    pthread_exit(NULL);
-	// exit (0);
+	return (0);
 }
 
 static struct cset *
@@ -439,7 +422,7 @@ setup(char *arg, STR *str, int cflag, int Cflag)
 int
 charcoll(const void *a, const void *b)
 {
-	static char sa[2], sb[2];
+	char sa[2] = {0}, sb[2] = {0};
 
 	sa[0] = *(const int *)a;
 	sb[0] = *(const int *)b;

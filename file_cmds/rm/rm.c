@@ -71,8 +71,8 @@ __used static const char rcsid[] =
 #endif
 #include "ios_error.h"
 
-static int dflag, eval, fflag, iflag, Pflag, vflag, Wflag, stdin_ok;
-static uid_t uid;
+static __thread int dflag, eval, fflag, iflag, Pflag, vflag, Wflag, stdin_ok;
+static __thread uid_t uid;
 
 static int	check __P((char *, char *, struct stat *));
 static int checkdir __P((char *));

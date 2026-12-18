@@ -58,19 +58,14 @@ static char *shquote(char **);
 static char *
 shquote(char **argv)
 {
-	static long arg_max = -1;
+	long arg_max = sysconf(_SC_ARG_MAX);
 	size_t len;
-	char **p, *dst, *src;
-	static char *buf = NULL;
+	char **p, *dst, *src, *buf;
 
-	if (buf == NULL) {
-        if ((arg_max = sysconf(_SC_ARG_MAX)) == -1) {
-			errx(1, "sysconf _SC_ARG_MAX failed");
-        }
-        if ((buf = malloc((u_int)(4 * arg_max)  +  1)) == NULL) {
-			errx(1, "malloc failed");
-        }
-	}
+	if (arg_max == -1)
+		errx(1, "sysconf _SC_ARG_MAX failed");
+	if ((buf = malloc(4 * (size_t)arg_max + 1)) == NULL)
+		errx(1, "malloc failed");
 
 	if (*argv == 0) {
 		buf[0] = 0;
@@ -119,13 +114,16 @@ fmt_argv(char **argv, char *cmd, size_t maxlen)
 		len = strlen(ap) + maxlen + 4;
 	}
 	cp = malloc(len);
-	if (cp == NULL)
+	if (cp == NULL) {
+		free(ap);
 		return (NULL);
+	}
 	if (ap == NULL)
 		sprintf(cp, " (%.*s)", (int)maxlen, cmd);
 	else if (strncmp(cmdpart(argv[0]), cmd, maxlen) != 0)
 		sprintf(cp, "%s (%.*s)", ap, (int)maxlen, cmd);
 	else
 		(void) strcpy(cp, ap);
+	free(ap);
 	return (cp);
 }

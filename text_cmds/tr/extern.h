@@ -46,7 +46,7 @@ typedef struct {
 	int		cnt;		/* character count */
 	wint_t		lastch;		/* last character */
 	wctype_t	cclass;		/* character class from wctype() */
-	wint_t		equiv[NCHARS_SB];	/* equivalence set */
+	wint_t		equiv[NCHARS_SB + 1];	/* equivalence set */
 	wint_t		*set;		/* set of characters */
 	char		*str;		/* user's string */
 } STR;

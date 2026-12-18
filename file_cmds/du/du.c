@@ -97,26 +97,57 @@ __FBSDID("$FreeBSD: src/usr.bin/du/du.c,v 1.38 2005/04/09 14:31:40 stefanf Exp $
 
 static unsigned long long vals_si [] = {1, KILO_SI_SZ, MEGA_SI_SZ, GIGA_SI_SZ, TERA_SI_SZ, PETA_SI_SZ};
 static unsigned long long vals_base2[] = {1, KILO_2_SZ, MEGA_2_SZ, GIGA_2_SZ, TERA_2_SZ, PETA_2_SZ};
-static unsigned long long *valp;
+static __thread unsigned long long *valp;
 
 typedef enum { NONE, KILO, MEGA, GIGA, TERA, PETA, UNIT_MAX } unit_t;
 
 static int unitp [] = { NONE, KILO, MEGA, GIGA, TERA, PETA };
 
-SLIST_HEAD(ignhead, ignentry) ignores;
+__thread SLIST_HEAD(ignhead, ignentry) ignores;
 struct ignentry {
 	char			*mask;
 	SLIST_ENTRY(ignentry)	next;
 };
 
-static int	linkchk(FTSENT *);
-static int	dirlinkchk(FTSENT *);
+struct links_entry {
+	struct links_entry *next;
+	struct links_entry *previous;
+	int	 links;
+	dev_t	 dev;
+	ino_t	 ino;
+};
+
+struct link_table {
+	struct links_entry **buckets, *free_list;
+	size_t number_buckets;
+	unsigned long number_entries;
+	char stop_allocating;
+};
+
+static int	linkchk(FTSENT *, struct link_table *, int);
+static int	dirlinkchk(FTSENT *, struct link_table *);
 static void	usage(void);
 static void		prthumanval(double);
 static unit_t		unit_adjust(double *);
 static void		ignoreadd(const char *);
 static void		ignoreclean(void);
 static int		ignorep(FTSENT *);
+
+static void
+free_links(void *arg)
+{
+	struct link_table *table = arg;
+	for (size_t i = 0; i <= table->number_buckets; ++i) {
+		struct links_entry *le = (i == table->number_buckets)
+		    ? table->free_list : table->buckets[i];
+		while (le != NULL) {
+			struct links_entry *next = le->next;
+			free(le);
+			le = next;
+		}
+	}
+	free(table->buckets);
+}
 
 int
 du_main(int argc, char *argv[])
@@ -130,7 +161,7 @@ du_main(int argc, char *argv[])
 	int		depth;
 	int		Hflag, Lflag, Pflag, aflag, sflag, dflag, cflag, hflag, ch, notused, rval;
 	char 		**save;
-	static char	dot[] = ".";
+	char	dot[] = ".";
 	off_t           *ftsnum, *ftsparnum;
 
 	setlocale(LC_ALL, "");
@@ -263,10 +294,13 @@ du_main(int argc, char *argv[])
 		err(1, "fts_open");
     }
 
+	struct link_table directories = {0}, files = {0};
+	pthread_cleanup_push(free_links, &directories);
+	pthread_cleanup_push(free_links, &files);
 	while ((p = fts_read(fts)) != NULL) {
 		switch (p->fts_info) {
 			case FTS_D:
-				if (ignorep(p) || dirlinkchk(p))
+				if (ignorep(p) || dirlinkchk(p, &directories))
 					fts_set(fts, p, FTS_SKIP);
 				break;
 			case FTS_DP:
@@ -315,7 +349,7 @@ du_main(int argc, char *argv[])
 				if (ignorep(p))
 					break;
 
-				if (p->fts_statp->st_nlink > 1 && linkchk(p))
+				if (p->fts_statp->st_nlink > 1 && linkchk(p, &files, p->fts_statp->st_nlink))
 					break;
 
 				if (listall || p->fts_level == 0) {
@@ -364,164 +398,16 @@ du_main(int argc, char *argv[])
 		}
 	}
 
+	fts_close(fts);
+	pthread_cleanup_pop(1);
+	pthread_cleanup_pop(1);
 	ignoreclean();
 	exit(rval);
 }
 
 static int
-linkchk(FTSENT *p)
+dirlinkchk(FTSENT *p, struct link_table *table)
 {
-	struct links_entry {
-		struct links_entry *next;
-		struct links_entry *previous;
-		int	 links;
-		dev_t	 dev;
-		ino_t	 ino;
-	};
-	static const size_t links_hash_initial_size = 8192;
-	static struct links_entry **buckets;
-	static struct links_entry *free_list;
-	static size_t number_buckets;
-	static unsigned long number_entries;
-	static char stop_allocating;
-	struct links_entry *le, **new_buckets;
-	struct stat *st;
-	size_t i, new_size;
-	int hash;
-
-	st = p->fts_statp;
-
-	/* If necessary, initialize the hash table. */
-	if (buckets == NULL) {
-		number_buckets = links_hash_initial_size;
-		buckets = malloc(number_buckets * sizeof(buckets[0]));
-        if (buckets == NULL) {
-			errx(1, "No memory for hardlink detection");
-        }
-		for (i = 0; i < number_buckets; i++)
-			buckets[i] = NULL;
-	}
-
-	/* If the hash table is getting too full, enlarge it. */
-	if (number_entries > number_buckets * 10 && !stop_allocating) {
-		new_size = number_buckets * 2;
-		new_buckets = malloc(new_size * sizeof(struct links_entry *));
-
-		/* Try releasing the free list to see if that helps. */
-		if (new_buckets == NULL && free_list != NULL) {
-			while (free_list != NULL) {
-				le = free_list;
-				free_list = le->next;
-				free(le);
-			}
-			new_buckets = malloc(new_size * sizeof(new_buckets[0]));
-		}
-
-		if (new_buckets == NULL) {
-			stop_allocating = 1;
-            warnx("No more memory for tracking hard links");
-		} else {
-			memset(new_buckets, 0,
-			    new_size * sizeof(struct links_entry *));
-			for (i = 0; i < number_buckets; i++) {
-				while (buckets[i] != NULL) {
-					/* Remove entry from old bucket. */
-					le = buckets[i];
-					buckets[i] = le->next;
-
-					/* Add entry to new bucket. */
-					hash = (le->dev ^ le->ino) % new_size;
-
-					if (new_buckets[hash] != NULL)
-						new_buckets[hash]->previous =
-						    le;
-					le->next = new_buckets[hash];
-					le->previous = NULL;
-					new_buckets[hash] = le;
-				}
-			}
-			free(buckets);
-			buckets = new_buckets;
-			number_buckets = new_size;
-		}
-	}
-
-	/* Try to locate this entry in the hash table. */
-	hash = ( st->st_dev ^ st->st_ino ) % number_buckets;
-	for (le = buckets[hash]; le != NULL; le = le->next) {
-		if (le->dev == st->st_dev && le->ino == st->st_ino) {
-			/*
-			 * Save memory by releasing an entry when we've seen
-			 * all of it's links.
-			 */
-			if (--le->links <= 0) {
-				if (le->previous != NULL)
-					le->previous->next = le->next;
-				if (le->next != NULL)
-					le->next->previous = le->previous;
-				if (buckets[hash] == le)
-					buckets[hash] = le->next;
-				number_entries--;
-				/* Recycle this node through the free list */
-				if (stop_allocating) {
-					free(le);
-				} else {
-					le->next = free_list;
-					free_list = le;
-				}
-			}
-			return (1);
-		}
-	}
-
-	if (stop_allocating)
-		return (0);
-
-	/* Add this entry to the links cache. */
-	if (free_list != NULL) {
-		/* Pull a node from the free list if we can. */
-		le = free_list;
-		free_list = le->next;
-	} else
-		/* Malloc one if we have to. */
-		le = malloc(sizeof(struct links_entry));
-	if (le == NULL) {
-		stop_allocating = 1;
-        warnx("No more memory for tracking hard links");
-		return (0);
-	}
-	le->dev = st->st_dev;
-	le->ino = st->st_ino;
-	le->links = st->st_nlink - 1;
-	number_entries++;
-	le->next = buckets[hash];
-	le->previous = NULL;
-	if (buckets[hash] != NULL)
-		buckets[hash]->previous = le;
-	buckets[hash] = le;
-	return (0);
-}
-
-static int
-dirlinkchk(FTSENT *p)
-{
-	struct links_entry {
-		struct links_entry *next;
-		struct links_entry *previous;
-		int	 links;
-		dev_t	 dev;
-		ino_t	 ino;
-	};
-	static const size_t links_hash_initial_size = 8192;
-	static struct links_entry **buckets;
-	static struct links_entry *free_list;
-	static size_t number_buckets;
-	static unsigned long number_entries;
-	static char stop_allocating;
-	struct links_entry *le, **new_buckets;
-	struct stat *st;
-	size_t i, new_size;
-	int hash;
 	struct attrbuf {
 		int size;
 		int linkcount;
@@ -535,45 +421,55 @@ dirlinkchk(FTSENT *p)
 		return 0;
 	if (buf.linkcount == 1)
 		return 0;
+	return linkchk(p, table, buf.linkcount);
+}
+
+static int
+linkchk(FTSENT *p, struct link_table *table, int links)
+{
+	static const size_t links_hash_initial_size = 8192;
+	struct links_entry *le, **new_buckets;
+	struct stat *st;
+	size_t i, new_size;
+	int hash;
+
 	st = p->fts_statp;
 
 	/* If necessary, initialize the hash table. */
-	if (buckets == NULL) {
-		number_buckets = links_hash_initial_size;
-		buckets = malloc(number_buckets * sizeof(buckets[0]));
-        if (buckets == NULL) {
-			errx(1, "No memory for directory hardlink detection");
+	if (table->buckets == NULL) {
+		table->buckets = calloc(links_hash_initial_size, sizeof(table->buckets[0]));
+        if (table->buckets == NULL) {
+			errx(1, "No memory for hardlink detection");
         }
-		for (i = 0; i < number_buckets; i++)
-			buckets[i] = NULL;
+		table->number_buckets = links_hash_initial_size;
 	}
 
 	/* If the hash table is getting too full, enlarge it. */
-	if (number_entries > number_buckets * 10 && !stop_allocating) {
-		new_size = number_buckets * 2;
+	if (table->number_entries > table->number_buckets * 10 && !table->stop_allocating) {
+		new_size = table->number_buckets * 2;
 		new_buckets = malloc(new_size * sizeof(struct links_entry *));
 
 		/* Try releasing the free list to see if that helps. */
-		if (new_buckets == NULL && free_list != NULL) {
-			while (free_list != NULL) {
-				le = free_list;
-				free_list = le->next;
+		if (new_buckets == NULL && table->free_list != NULL) {
+			while (table->free_list != NULL) {
+				le = table->free_list;
+				table->free_list = le->next;
 				free(le);
 			}
 			new_buckets = malloc(new_size * sizeof(new_buckets[0]));
 		}
 
 		if (new_buckets == NULL) {
-			stop_allocating = 1;
-            warnx("No more memory for tracking directory hard links");
+			table->stop_allocating = 1;
+            warnx("No more memory for tracking hard links");
 		} else {
 			memset(new_buckets, 0,
 			    new_size * sizeof(struct links_entry *));
-			for (i = 0; i < number_buckets; i++) {
-				while (buckets[i] != NULL) {
+			for (i = 0; i < table->number_buckets; i++) {
+				while (table->buckets[i] != NULL) {
 					/* Remove entry from old bucket. */
-					le = buckets[i];
-					buckets[i] = le->next;
+					le = table->buckets[i];
+					table->buckets[i] = le->next;
 
 					/* Add entry to new bucket. */
 					hash = (le->dev ^ le->ino) % new_size;
@@ -586,15 +482,15 @@ dirlinkchk(FTSENT *p)
 					new_buckets[hash] = le;
 				}
 			}
-			free(buckets);
-			buckets = new_buckets;
-			number_buckets = new_size;
+			free(table->buckets);
+			table->buckets = new_buckets;
+			table->number_buckets = new_size;
 		}
 	}
 
 	/* Try to locate this entry in the hash table. */
-	hash = ( st->st_dev ^ st->st_ino ) % number_buckets;
-	for (le = buckets[hash]; le != NULL; le = le->next) {
+	hash = ( st->st_dev ^ st->st_ino ) % table->number_buckets;
+	for (le = table->buckets[hash]; le != NULL; le = le->next) {
 		if (le->dev == st->st_dev && le->ino == st->st_ino) {
 			/*
 			 * Save memory by releasing an entry when we've seen
@@ -605,45 +501,46 @@ dirlinkchk(FTSENT *p)
 					le->previous->next = le->next;
 				if (le->next != NULL)
 					le->next->previous = le->previous;
-				if (buckets[hash] == le)
-					buckets[hash] = le->next;
-				number_entries--;
+				if (table->buckets[hash] == le)
+					table->buckets[hash] = le->next;
+				table->number_entries--;
 				/* Recycle this node through the free list */
-				if (stop_allocating) {
+				if (table->stop_allocating) {
 					free(le);
 				} else {
-					le->next = free_list;
-					free_list = le;
+					le->next = table->free_list;
+					table->free_list = le;
 				}
 			}
 			return (1);
 		}
 	}
 
-	if (stop_allocating)
+	if (table->stop_allocating)
 		return (0);
+
 	/* Add this entry to the links cache. */
-	if (free_list != NULL) {
+	if (table->free_list != NULL) {
 		/* Pull a node from the free list if we can. */
-		le = free_list;
-		free_list = le->next;
+		le = table->free_list;
+		table->free_list = le->next;
 	} else
 		/* Malloc one if we have to. */
 		le = malloc(sizeof(struct links_entry));
 	if (le == NULL) {
-		stop_allocating = 1;
+		table->stop_allocating = 1;
         warnx("No more memory for tracking hard links");
 		return (0);
 	}
 	le->dev = st->st_dev;
 	le->ino = st->st_ino;
-	le->links = buf.linkcount - 1;
-	number_entries++;
-	le->next = buckets[hash];
+	le->links = links - 1;
+	table->number_entries++;
+	le->next = table->buckets[hash];
 	le->previous = NULL;
-	if (buckets[hash] != NULL)
-		buckets[hash]->previous = le;
-	buckets[hash] = le;
+	if (table->buckets[hash] != NULL)
+		table->buckets[hash]->previous = le;
+	table->buckets[hash] = le;
 	return (0);
 }
 

@@ -38,15 +38,15 @@ __FBSDID("$FreeBSD$");
 #include "xmalloc.h"
 #include "ios_error.h"
 
-int	 Nflag, Pflag, diff_rflag, Tflag, diff_cflag;
-static int     sflag;
-int	 diff_format, diff_context, status, ignore_file_case;
-int	 tabsize = 8;
-char	*start, *ifdefname, *diffargs, *diff_label[2], *ignore_pats;
-char	*group_format = NULL;
-struct stat stb1, stb2;
-struct excludes *excludes_list;
-regex_t	 ignore_re;
+__thread int	 Nflag, Pflag, diff_rflag, Tflag, diff_cflag;
+static __thread int     sflag;
+__thread int	 diff_format, diff_context, status, ignore_file_case;
+__thread int	 tabsize = 8;
+__thread char	*start, *ifdefname, *diffargs, *diff_label[2], *ignore_pats;
+__thread char	*group_format = NULL;
+__thread struct stat stb1, stb2;
+__thread struct excludes *excludes_list;
+__thread regex_t	 ignore_re;
 
 #define	OPTIONS	"0123456789aBbC:cdD:efHhI:iL:lnNPpqrS:sTtU:uwX:x:"
 enum {

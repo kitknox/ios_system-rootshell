@@ -66,7 +66,7 @@ static int	permission(const char *);
 static void	setfile(const char *, struct stat *);
 static void	usage(int);
 
-static int eval, force, verbose, cat;
+static __thread int eval, force, verbose, cat;
 
 int
 compress_main(int argc, char *argv[])
@@ -388,7 +388,7 @@ err:	if (ofp) {
 void
 setfile(const char *name, struct stat *fs)
 {
-	static struct timeval tv[2];
+	static __thread struct timeval tv[2];
 
 	fs->st_mode &= S_ISUID|S_ISGID|S_IRWXU|S_IRWXG|S_IRWXO;
 

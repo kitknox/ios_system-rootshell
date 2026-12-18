@@ -167,6 +167,7 @@ int awk_main(int argc, char *argv[])
 	const char *fs = NULL;
 	char *fn, *vn;
     initializeVariables();
+	init_lexer();
 
 	setlocale(LC_CTYPE, "");
 	setlocale(LC_COLLATE, "");

@@ -48,9 +48,7 @@ struct qentry {
 	struct str	 	data;
 };
 
-// queue is the only item in grep that is not a thread-local variable.
-// it could create issues, but at the same time the macros are not thread-friendly.
-static STAILQ_HEAD(, qentry)	queue = STAILQ_HEAD_INITIALIZER(queue);
+static __thread STAILQ_HEAD(, qentry) queue;
 static __thread unsigned long long	count;
 
 static struct qentry	*dequeue(void);
@@ -60,8 +58,10 @@ enqueue(struct str *x)
 {
 	struct qentry *item;
 
-	item = grep_malloc(sizeof(struct qentry));
-	item->data.dat = grep_malloc(sizeof(char) * x->len);
+	if (STAILQ_EMPTY(&queue))
+		STAILQ_INIT(&queue);
+	item = grep_malloc(sizeof(struct qentry) + x->len);
+	item->data.dat = (char *)(item + 1);
 	item->data.len = x->len;
 	item->data.line_no = x->line_no;
 	item->data.off = x->off;

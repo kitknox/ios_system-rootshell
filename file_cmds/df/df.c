@@ -113,7 +113,7 @@ struct maxwidths {
 
 static unsigned long long vals_si [] = {1, KILO_SI_SZ, MEGA_SI_SZ, GIGA_SI_SZ, TERA_SI_SZ, PETA_SI_SZ};
 static unsigned long long vals_base2[] = {1, KILO_2_SZ, MEGA_2_SZ, GIGA_2_SZ, TERA_2_SZ, PETA_2_SZ};
-static unsigned long long *valp;
+static __thread unsigned long long *valp;
 
 typedef enum { NONE, KILO, MEGA, GIGA, TERA, PETA, UNIT_MAX } unit_t;
 
@@ -133,8 +133,8 @@ static unit_t	  unit_adjust(double *);
 static void	  update_maxwidths(struct maxwidths *, struct statfs *);
 static void	  usage(void);
 
-static int	aflag = 0, hflag, iflag, nflag;
-static int headerlen, timesthrough;
+static __thread int	aflag = 0, hflag, iflag, nflag;
+static __thread int headerlen, timesthrough;
 
 static __inline int imax(int a, int b)
 {
@@ -444,9 +444,9 @@ static intmax_t fsbtoblk(int64_t num, uint64_t fsbs, u_long bs, char *fs)
 void
 prtstat(struct statfs *sfsp, struct maxwidths *mwp)
 {
-	static long blocksize;
+	static __thread long blocksize;
 	// static int headerlen, timesthrough;
-	static const char *header;
+	static __thread const char *header;
 	uint64_t used, availblks, inodes;
 	char * avail_str;
 
@@ -526,7 +526,7 @@ prtstat(struct statfs *sfsp, struct maxwidths *mwp)
 void
 update_maxwidths(struct maxwidths *mwp, struct statfs *sfsp)
 {
-	static long blocksize;
+	static __thread long blocksize;
 	int dummy;
 
 	if (blocksize == 0)

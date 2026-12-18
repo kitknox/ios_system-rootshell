@@ -245,6 +245,7 @@ genequiv(s)
 	 * to-one mappings are supported.
 	 * XXX Equivalence classes not supported in multibyte locales.
 	 */
+	s->equiv[1] = OOBCH;
 	src[0] = (char)s->equiv[0];
 	src[1] = '\0';
 	if (MB_CUR_MAX == 1 && strxfrm(dst, src, sizeof(dst)) == 1) {
@@ -301,9 +302,8 @@ genrange(STR *s, int was_octal)
 		s->str = savestart;
 		return (0);
 	}
-    if ((s->set = p = malloc((NCHARS_SB + 1) * sizeof(int))) == NULL) {
-		err(1, "genrange() malloc");
-    }
+	/* Ranges and equivalence classes are consumed one at a time. */
+	s->set = p = s->equiv;
 	for (cnt = 0; cnt < NCHARS_SB; cnt++)
 		if (charcoll((const void *)&cnt, (const void *)&(s->lastch)) >= 0 &&
 		    charcoll((const void *)&cnt, (const void *)&stopval) <= 0)

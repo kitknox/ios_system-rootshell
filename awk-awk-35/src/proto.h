@@ -30,6 +30,7 @@ extern	Node	*notnull(Node *);
 extern	int	yyparse(void);
 
 extern	int	yylex(void);
+extern	void	init_lexer(void);
 extern	void	startreg(void);
 extern	int	input(void);
 extern	void	unput(int);

@@ -84,14 +84,14 @@ struct excludes {
 	struct excludes *next;
 };
 
-extern int	Nflag, Pflag, diff_rflag, Tflag, diff_cflag;
-extern int	diff_format, diff_context, status, ignore_file_case;
-extern int	tabsize;
-extern char	*start, *ifdefname, *diffargs, *diff_label[2], *ignore_pats;
-extern char	*group_format;
-extern struct	stat stb1, stb2;
-extern struct	excludes *excludes_list;
-extern regex_t	ignore_re;
+extern __thread int	Nflag, Pflag, diff_rflag, Tflag, diff_cflag;
+extern __thread int	diff_format, diff_context, status, ignore_file_case;
+extern __thread int	tabsize;
+extern __thread char	*start, *ifdefname, *diffargs, *diff_label[2], *ignore_pats;
+extern __thread char	*group_format;
+extern __thread struct	stat stb1, stb2;
+extern __thread struct	excludes *excludes_list;
+extern __thread regex_t	ignore_re;
 
 char	*splice(char *, char *);
 int	diffreg(char *, char *, int, int);

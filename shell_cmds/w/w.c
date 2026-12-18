@@ -103,33 +103,32 @@ static const char sccsid[] = "@(#)w.c	8.4 (Berkeley) 4/16/94";
 #include "extern.h"
 #include "ios_error.h"
 
-static struct timeval	boottime;
+static __thread struct timeval	boottime;
 #if !HAVE_UTMPX
-static struct utmp	utmp;
+static __thread struct utmp	utmp;
 #endif
-static struct winsize	ws;
+static __thread struct winsize	ws;
 #if HAVE_KVM
-static kvm_t	       *kd;
+static __thread kvm_t	       *kd;
 #endif
-static time_t		now;		/* the current time of day */
-static int		ttywidth;	/* width of tty */
-static int		argwidth;	/* width of tty */
-static int		header = 1;	/* true if -h flag: don't print heading */
+static __thread time_t		now;		/* the current time of day */
+static __thread int		ttywidth;	/* width of tty */
+static __thread int		argwidth;	/* width of tty */
+static __thread int		header = 1;	/* true if -h flag: don't print heading */
 #if !HAVE_UTMPX
-static int		nflag;		/* true if -n flag: don't convert addrs */
+static __thread int		nflag;		/* true if -n flag: don't convert addrs */
 #endif
 #ifndef __APPLE__
-static int		dflag;		/* true if -d flag: output debug info */
+static __thread int		dflag;		/* true if -d flag: output debug info */
 #endif
-static int		sortidle;	/* sort by idle time */
+static __thread int		sortidle;	/* sort by idle time */
 __thread int		use_ampm;	/* use AM/PM time */
-static int             use_comma;      /* use comma as floats separator */
-static char	      **sel_users;	/* login array of particular users selected */
+static __thread int             use_comma;      /* use comma as floats separator */
 
 /*
  * One of these per active utmp entry.
  */
-static struct	utmp_entry {
+struct	utmp_entry {
 	struct	utmp_entry *next;
 #if HAVE_UTMPX
 	struct	utmpx utmp;
@@ -141,7 +140,8 @@ static struct	utmp_entry {
 	struct	kinfo_proc *kp;		/* `most interesting' proc */
 	char	*args;			/* arg list of interesting process */
 	struct	kinfo_proc *dkp;	/* debug option proc list */
-} *ep, *ehead = NULL, **nextp = &ehead;
+};
+static __thread struct utmp_entry *ep;
 
 #ifndef __APPLE__
 #define	debugproc(p) *((struct kinfo_proc **)&(p)->ki_udata)
@@ -165,6 +165,8 @@ char *fmt_argv(char **, char *, int);	/* ../../bin/ps/fmt.c */
 int
 w_main(int argc, char *argv[])
 {
+	char **sel_users = NULL;
+	struct utmp_entry *ehead = NULL, **nextp = &ehead;
 	struct kinfo_proc *kp;
 	struct kinfo_proc *kprocbuf;
 	struct kinfo_proc *dkp;
@@ -602,6 +604,10 @@ w_main(int argc, char *argv[])
 		free(ep->args);
 #endif
 	}
+	while ((ep = ehead) != NULL) {
+		ehead = ep->next;
+		free(ep);
+	}
 #if HAVE_KVM
 	(void)kvm_close(kd);
 #else
@@ -679,7 +685,7 @@ pr_header(time_t *nowp, int nusers)
 static struct stat *
 ttystat(char *line, int sz)
 {
-	static struct stat sb;
+	static __thread struct stat sb;
 	char ttybuf[MAXPATHLEN];
 
 	(void)snprintf(ttybuf, sizeof(ttybuf), "%s%.*s", _PATH_DEV, sz, line);

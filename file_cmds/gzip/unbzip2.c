@@ -39,14 +39,7 @@ unbzip2(int in, int out, char *pre, size_t prelen, off_t *bytes_in)
 	int		ret, end_of_file, cold = 0;
 	off_t		bytes_out = 0;
 	bz_stream	bzs;
-	static char	*inbuf, *outbuf;
-
-	if (inbuf == NULL)
-		inbuf = malloc(BUFLEN);
-	if (outbuf == NULL)
-		outbuf = malloc(BUFLEN);
-	if (inbuf == NULL || outbuf == NULL)
-	        maybe_err("malloc");
+	static __thread char inbuf[BUFLEN], outbuf[BUFLEN];
 
 	bzs.bzalloc = NULL;
 	bzs.bzfree = NULL;

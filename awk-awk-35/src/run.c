@@ -78,25 +78,25 @@ extern	__thread int	pairstack[];
 extern	__thread Awkfloat	srand_seed;
 
 __thread Node	*winner = NULL;	/* root of parse tree */
-Cell	*tmps;		/* free temporary cells for execution */
+__thread Cell	*tmps;		/* free temporary cells for execution */
 
-static Cell	truecell	={ OBOOL, BTRUE, 0, 0, 1.0, NUM, NULL, NULL };
-Cell	*True	= &truecell;
-static Cell	falsecell	={ OBOOL, BFALSE, 0, 0, 0.0, NUM, NULL, NULL };
-Cell	*False	= &falsecell;
-static Cell	breakcell	={ OJUMP, JBREAK, 0, 0, 0.0, NUM, NULL, NULL };
-Cell	*jbreak	= &breakcell;
-static Cell	contcell	={ OJUMP, JCONT, 0, 0, 0.0, NUM, NULL, NULL };
-Cell	*jcont	= &contcell;
-static Cell	nextcell	={ OJUMP, JNEXT, 0, 0, 0.0, NUM, NULL, NULL };
-Cell	*jnext	= &nextcell;
-static Cell	nextfilecell	={ OJUMP, JNEXTFILE, 0, 0, 0.0, NUM, NULL, NULL };
-Cell	*jnextfile	= &nextfilecell;
-static Cell	exitcell	={ OJUMP, JEXIT, 0, 0, 0.0, NUM, NULL, NULL };
-Cell	*jexit	= &exitcell;
-static Cell	retcell		={ OJUMP, JRET, 0, 0, 0.0, NUM, NULL, NULL };
-Cell	*jret	= &retcell;
-static Cell	tempcell	={ OCELL, CTEMP, 0, EMPTY, 0.0, NUM|STR|DONTFREE, NULL, NULL };
+static __thread Cell	truecell	={ OBOOL, BTRUE, 0, 0, 1.0, NUM, NULL, NULL };
+#define True (&truecell)
+static __thread Cell	falsecell	={ OBOOL, BFALSE, 0, 0, 0.0, NUM, NULL, NULL };
+#define False (&falsecell)
+static __thread Cell	breakcell	={ OJUMP, JBREAK, 0, 0, 0.0, NUM, NULL, NULL };
+#define jbreak (&breakcell)
+static __thread Cell	contcell	={ OJUMP, JCONT, 0, 0, 0.0, NUM, NULL, NULL };
+#define jcont (&contcell)
+static __thread Cell	nextcell	={ OJUMP, JNEXT, 0, 0, 0.0, NUM, NULL, NULL };
+#define jnext (&nextcell)
+static __thread Cell	nextfilecell	={ OJUMP, JNEXTFILE, 0, 0, 0.0, NUM, NULL, NULL };
+#define jnextfile (&nextfilecell)
+static __thread Cell	exitcell	={ OJUMP, JEXIT, 0, 0, 0.0, NUM, NULL, NULL };
+#define jexit (&exitcell)
+static __thread Cell	retcell		={ OJUMP, JRET, 0, 0, 0.0, NUM, NULL, NULL };
+#define jret (&retcell)
+static const Cell	tempcell	={ OCELL, CTEMP, 0, EMPTY, 0.0, NUM|STR|DONTFREE, NULL, NULL };
 
 __thread Node	*curnode = NULL;	/* the node being executed, for debugging */
 
@@ -338,9 +338,9 @@ struct Frame {	/* stack frame for awk function calls */
 
 #define	NARGS	50	/* max args in a call */
 
-struct Frame *frame = NULL;	/* base of stack frames; dynamically allocated */
-int	nframe = 0;		/* number of frames allocated */
-struct Frame *frp = NULL;	/* frame pointer. bottom level unused */
+__thread struct Frame *frame = NULL;	/* base of stack frames; dynamically allocated */
+__thread int	nframe = 0;		/* number of frames allocated */
+__thread struct Frame *frp = NULL;	/* frame pointer. bottom level unused */
 
 Cell *call(Node **a, int n)	/* function call.  very kludgy and fragile */
 {
@@ -948,8 +948,8 @@ int format(char **pbuf, int *pbufsize, const char *s, Node *a)	/* printf-like co
 #define FMTSZ(a)   (fmtsz - ((a) - fmt))
 #define BUFSZ(a)   (bufsize - ((a) - buf))
 
-	static bool first = true;
-	static bool have_a_format = false;
+	static __thread bool first = true;
+	static __thread bool have_a_format = false;
 
 	if (first) {
 		char xbuf[100];
@@ -1890,13 +1890,13 @@ FILE *redirect(int a, Node *b)	/* set up all i/o redirections */
 	return fp;
 }
 
-struct files {
+__thread struct files {
 	FILE	*fp;
 	const char	*fname;
 	int	mode;	/* '|', 'a', 'w' => LE/LT, GT */
 } *files;
 
-size_t nfiles;
+__thread size_t nfiles;
 
 static void stdinit(void)	/* in case stdin, etc., are not constants */
 {
@@ -2050,6 +2050,7 @@ void closeall(void)
     // iOS: clear memory:
     free(files);
     files = NULL;
+    nfiles = 0;
     free(frame);
     frame = NULL;
 }
@@ -2231,8 +2232,8 @@ void backsub(char **pb_ptr, const char **sptr_ptr)	/* handle \\& variations */
 {						/* sptr[0] == '\\' */
 	char *pb = *pb_ptr;
 	const char *sptr = *sptr_ptr;
-	static bool first = true;
-	static bool do_posix = false;
+	static __thread bool first = true;
+	static __thread bool do_posix = false;
 
 	if (first) {
 		first = false;

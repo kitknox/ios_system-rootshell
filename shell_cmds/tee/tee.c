@@ -65,7 +65,7 @@ typedef struct _list {
 	// int fd;
 	char *name;
 } LIST;
-static LIST *head;
+static __thread LIST *head;
 
 static void	add __P((FILE*, char *));
 int	tee_main __P((int, char **));
@@ -96,9 +96,14 @@ tee_main(argc, argv)
 		case 'a':
 			append = 1;
 			break;
-		case 'i':
-			(void)signal(SIGINT, SIG_IGN);
+		case 'i': {
+			/* Ignore interrupts on this worker only. */
+			sigset_t mask;
+			sigemptyset(&mask);
+			sigaddset(&mask, SIGINT);
+			pthread_sigmask(SIG_BLOCK, &mask, NULL);
 			break;
+		}
 		case '?':
 		default:
 			(void)fprintf(thread_stderr, "usage: tee [-ai] [file ...]\n");
@@ -114,7 +119,7 @@ tee_main(argc, argv)
 	add(thread_stdout, "stdout");
 
 	for (exitval = 0; *argv; ++argv)
-        if ((fd = fopen(*argv, append ? "a" : "w")) < 0) {
+        if ((fd = fopen(*argv, append ? "a" : "w")) == NULL) {
             warn("%s", *argv);
 			exitval = 1;
 		} else
@@ -139,7 +144,7 @@ tee_main(argc, argv)
 	}
 
     for (p = head; p; p = p->next) {
-        if (strcmp(p->name, "stdout") != 0) {
+        if (p->stream != thread_stdout) {
             if (fclose(p->stream) == -1) {
                 warn("%s", p->name);
                 exitval = 1;

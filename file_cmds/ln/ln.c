@@ -54,15 +54,15 @@ __FBSDID("$FreeBSD: src/bin/ln/ln.c,v 1.34 2006/02/14 11:08:05 glebius Exp $");
 #include <unistd.h>
 #include "ios_error.h"
 
-static int	fflag;				/* Unlink existing files. */
-static int	Fflag;				/* Remove empty directories also. */
-static int	hflag;				/* Check new name for symlink first. */
-static int	iflag;				/* Interactive mode. */
-static int	sflag;				/* Symbolic, not hard, link. */
-static int	vflag;				/* Verbose output. */
+static __thread int	fflag;				/* Unlink existing files. */
+static __thread int	Fflag;				/* Remove empty directories also. */
+static __thread int	hflag;				/* Check new name for symlink first. */
+static __thread int	iflag;				/* Interactive mode. */
+static __thread int	sflag;				/* Symbolic, not hard, link. */
+static __thread int	vflag;				/* Verbose output. */
 					/* System link call. */
-static int (*linkf)(const char *, const char *);
-static char	linkch;
+static __thread int (*linkf)(const char *, const char *);
+static __thread char	linkch;
 
 static int	linkit(const char *, const char *, int);
 static void	usage(void);

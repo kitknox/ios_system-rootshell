@@ -94,12 +94,12 @@ static u_quad_t	 makenines(u_quad_t);
 static int	 mastercmp(const FTSENT **, const FTSENT **);
 static void	 traverse(int, char **, int);
 
-static void (*printfcn)(DISPLAY *);
-static int (*sortfcn)(const FTSENT *, const FTSENT *);
+static __thread void (*printfcn)(DISPLAY *);
+static __thread int (*sortfcn)(const FTSENT *, const FTSENT *);
 
 __thread long blocksize;			/* block size units */
 __thread int termwidth = 80;		/* default terminal width */
-static int output;        /* If anything output. */
+static __thread int output;        /* If anything output. */
 
 /* flags */
 __thread       int f_accesstime;	/* use time of last access */
@@ -107,29 +107,29 @@ __thread       int f_birthtime;		/* use time of file birth */
 __thread       int f_flags;		/* show flags associated with a file */
 __thread       int f_humanval;		/* show human-readable file sizes */
 __thread       int f_inode;		/* print inode */
-static int f_kblocks;		/* print size in kilobytes */
-static int f_listdir;		/* list actual directory, not contents */
-static int f_listdot;		/* list files beginning with . */
+static __thread int f_kblocks;		/* print size in kilobytes */
+static __thread int f_listdir;		/* list actual directory, not contents */
+static __thread int f_listdot;		/* list files beginning with . */
 __thread       int f_longform;		/* long listing format */
 __thread       int f_nonprint;		/* show unprintables as ? */
-static int f_nosort;		/* don't sort output */
+static __thread int f_nosort;		/* don't sort output */
 __thread       int f_notabs;		/* don't use tab-separated multi-col output */
 __thread       int f_numericonly;	/* don't convert uid/gid to name */
 __thread       int f_octal;		/* show unprintables as \xxx */
 __thread       int f_octal_escape;	/* like f_octal but use C escapes if possible */
-static int f_recursive;		/* ls subdirectories also */
-static int f_reversesort;	/* reverse whatever sort is used */
+static __thread int f_recursive;		/* ls subdirectories also */
+static __thread int f_reversesort;	/* reverse whatever sort is used */
 __thread       int f_sectime;		/* print the real time for all files */
-static int f_singlecol;		/* use single column output */
+static __thread int f_singlecol;		/* use single column output */
 __thread       int f_size;		/* list size in short listing */
 __thread       int f_slash;		/* similar to f_type, but only for dirs */
 __thread       int f_sortacross;	/* sort across rows, not down columns */
 __thread       int f_statustime;	/* use time of last mode change */
 __thread       int f_stream;		/* stream the output, separate with commas */
-static int f_timesort;		/* sort by time vice name */
-static int f_sizesort;		/* sort by size */
+static __thread int f_timesort;		/* sort by time vice name */
+static __thread int f_sizesort;		/* sort by size */
 __thread       int f_type;		/* add type character for non-regular files */
-static int f_whiteout;		/* show whiteout entries */
+static __thread int f_whiteout;		/* show whiteout entries */
 __thread       int f_acl;		/* show ACLs in long listing */
 __thread       int f_xattr;		/* show extended attributes in long listing */
 __thread       int f_group;		/* show group */
@@ -137,11 +137,11 @@ __thread       int f_owner;		/* show owner */
 #ifdef COLORLS
 __thread       int f_color;		/* add type in color for non-regular files */
 
-char *ansi_bgcol;		/* ANSI sequence to set background colour */
-char *ansi_fgcol;		/* ANSI sequence to set foreground colour */
-char *ansi_coloff;		/* ANSI sequence to reset colours */
-char *attrs_off;		/* ANSI sequence to turn off attributes */
-char *enter_bold;		/* ANSI sequence to set color to bold mode */
+__thread char *ansi_bgcol;		/* ANSI sequence to set background colour */
+__thread char *ansi_fgcol;		/* ANSI sequence to set foreground colour */
+__thread char *ansi_coloff;		/* ANSI sequence to reset colours */
+__thread char *attrs_off;		/* ANSI sequence to turn off attributes */
+__thread char *enter_bold;		/* ANSI sequence to set color to bold mode */
 #endif
 
 static void initializeAllFlags()
@@ -189,12 +189,12 @@ static void initializeAllFlags()
 }
 
 
-static int rval;
+static __thread int rval;
 
 int
 ls_main(int argc, char *argv[])
 {
-	static char dot[] = ".", *dotav[] = {dot, NULL};
+	char dot[] = ".", *dotav[] = {dot, NULL};
 	struct winsize win;
 	int ch, fts_options, notused;
 	char *p;

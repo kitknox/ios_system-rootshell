@@ -73,7 +73,7 @@ static const char sccsid[] = "@(#)main.c	8.2 (Berkeley) 1/3/94";
  */
 struct s_compunit {
 	struct s_compunit *next;
-	enum e_cut {CU_FILE, CU_STRING} type;
+	enum e_cut {CU_FILE, CU_STRING, CU_EXPRESSION} type;
 	char *s;			/* Pointer to string or fname */
 };
 
@@ -81,7 +81,7 @@ struct s_compunit {
  * Linked list pointer to compilation units and pointer to current
  * next pointer.
  */
-static struct s_compunit *script, **cu_nextp = &script;
+static __thread struct s_compunit *script, **cu_nextp;
 
 /*
  * Linked list of files to be processed
@@ -95,14 +95,14 @@ struct s_flist {
  * Linked list pointer to files and pointer to current
  * next pointer.
  */
-static struct s_flist *files = NULL, **fl_nextp = &files;
+static __thread struct s_flist *files = NULL, **fl_nextp;
 
 __thread FILE *infile;			/* Current input file */
 __thread FILE *outfile;			/* Current output file */
 
 __thread int aflag, eflag, sed_nflag;
 __thread int rflags = 0;
-static int rval;		/* Exit status */
+static __thread int rval;		/* Exit status */
 
 /*
  * Current file and line number; line numbers restart across compilation
@@ -110,8 +110,8 @@ static int rval;		/* Exit status */
  */
 const __thread char *fname;		/* File name. */
 const __thread char *outfname;		/* Output file name */
-static char oldfname[PATH_MAX];	/* Old file name (for in-place editing) */
-static char tmpfname[PATH_MAX];	/* Temporary file name (for in-place editing) */
+static __thread char oldfname[PATH_MAX];	/* Old file name (for in-place editing) */
+static __thread char tmpfname[PATH_MAX];	/* Temporary file name (for in-place editing) */
 const __thread char *inplace;		/* Inplace edit file extension. */
 __thread u_long linenum;
 
@@ -120,25 +120,75 @@ static void add_file(char *);
 static int inplace_edit(char **);
 static void usage(void);
 
+/* A normal end of input (including q) completes this file. On errors or
+ * cancellation the cleanup handler only discards our private output. */
+static void
+finish_file(void)
+{
+	if (ios_sessionCancelRequested())
+		exit(1);
+	if (infile != NULL && infile != thread_stdin) {
+		if (ferror(infile))
+			err(1, "%s", fname);
+		fclose(infile);
+	}
+	infile = NULL;
+	if (outfile != NULL && outfile != thread_stdout) {
+		FILE *out = outfile;
+		outfile = NULL;
+		int failed = ferror(out);
+		if (fclose(out) != 0 || failed)
+			err(1, "%s", tmpfname);
+		if (*oldfname && rename(fname, oldfname) != 0)
+			err(1, "%s", fname);
+		if (rename(tmpfname, fname) != 0)
+			err(1, "%s", tmpfname);
+	}
+	*oldfname = *tmpfname = '\0';
+	outfname = NULL;
+}
+
+struct sed_inputs {
+	struct s_compunit *units;
+	struct s_flist *names;
+};
+
+static void
+cleanup_sed(void *arg)
+{
+	struct sed_inputs *inputs = arg;
+
+	if (infile != NULL && infile != thread_stdin)
+		fclose(infile);
+	if (outfile != NULL && outfile != thread_stdout)
+		fclose(outfile);
+	if (*tmpfname)
+		unlink(tmpfname);
+	free_spaces();
+	while (inputs->units) {
+		struct s_compunit *unit = inputs->units;
+		inputs->units = unit->next;
+		if (unit->type == CU_EXPRESSION)
+			free(unit->s);
+		free(unit);
+	}
+	while (inputs->names) {
+		struct s_flist *file = inputs->names;
+		inputs->names = file->next;
+		free(file);
+	}
+}
+
 int
 sed_main(int argc, char *argv[])
 {
 	int c, fflag;
 	char *temp_arg;
 
-    // init all flags:
-    aflag = eflag = sed_nflag = rflags = 0;
-    infile = NULL;
-    outfile = NULL;
-    fl_nextp = &files;
-    if (files != NULL) {
-        while (files != NULL) { struct s_flist *next = files->next; free(files); files = next; }
-    }
-    cu_nextp = &script;
-    if (script != NULL) {
-        while (script != NULL) { struct s_compunit *next = script->next; free(script); script = next; }
-    }
-    rval = 0;        /* Exit status */
+	struct sed_inputs inputs = {0};
+	pthread_cleanup_push(cleanup_sed, &inputs);
+	fl_nextp = &inputs.names;
+	cu_nextp = &inputs.units;
 
 	(void) setlocale(LC_ALL, "");
 
@@ -160,7 +210,7 @@ sed_main(int argc, char *argv[])
             }
 			strcpy(temp_arg, optarg);
 			strcat(temp_arg, "\n");
-			add_compunit(CU_STRING, temp_arg);
+			add_compunit(CU_EXPRESSION, temp_arg);
 			break;
 		case 'f':
 			fflag = 1;
@@ -189,6 +239,7 @@ sed_main(int argc, char *argv[])
 		argv++;
 	}
 
+	script = inputs.units;
 	compile();
 
 	/* Continue with first and start second usage */
@@ -197,12 +248,11 @@ sed_main(int argc, char *argv[])
 			add_file(*argv);
 	else
 		add_file(NULL);
+	files = inputs.names;
 	process();
+	finish_file();
 	cfclose(prog, NULL);
-	// if (fclose(stdout))
-	//	err(1, "stdout");
-    if ((infile != NULL) && (infile != thread_stdin)) fclose(infile);
-    if ((outfile != NULL) && (outfile != thread_stdout)) fclose(outfile);
+	pthread_cleanup_pop(1);
     exit(rval);
 }
 
@@ -223,9 +273,9 @@ char *
 cu_fgets(char *buf, int n, int *more)
 {
 	static __thread enum {ST_EOF, ST_FILE, ST_STRING} state = ST_EOF;
-	static FILE *f;		/* Current open file */
-	static char *s;		/* Current pointer inside string */
-	static char string_ident[30];
+	static __thread FILE *f;		/* Current open file */
+	static __thread char *s;		/* Current pointer inside string */
+	static __thread char string_ident[30];
 	char *p;
 
 again:
@@ -245,6 +295,7 @@ again:
 			fname = script->s;
 			state = ST_FILE;
 			goto again;
+		case CU_EXPRESSION:
 		case CU_STRING:
 			if ((snprintf(string_ident,
 			    sizeof(string_ident), "\"%s\"", script->s)) >=
@@ -323,7 +374,7 @@ mf_fgets(SPACE *sp, enum e_spflag spflag)
 	size_t len;
 	char *p;
 	int c;
-	static int firstfile;
+	static __thread int firstfile;
 
 	if (infile == NULL) {
 		/* stdin? */
@@ -349,28 +400,8 @@ mf_fgets(SPACE *sp, enum e_spflag spflag)
 			sp->len = 0;
 			return (0);
 		}
-		if (infile != NULL) {
-            if (infile != thread_stdin) {
-                    fclose(infile);
-                    infile = NULL;
-            }
-			if (*oldfname != '\0') {
-				if (rename(fname, oldfname) != 0) {
-                    warn("rename()");
-					unlink(tmpfname);
-                    exit(1);
-				}
-				*oldfname = '\0';
-			}
-			if (*tmpfname != '\0') {
-				if (outfile != NULL && outfile != thread_stdout)
-					fclose(outfile);
-				outfile = NULL;
-				rename(tmpfname, fname);
-				*tmpfname = '\0';
-			}
-			outfname = NULL;
-		}
+		if (infile != NULL)
+			finish_file();
 		if (firstfile == 0)
 			files = files->next;
 		else
@@ -394,20 +425,24 @@ mf_fgets(SPACE *sp, enum e_spflag spflag)
 				    sizeof(oldfname));
 				len = strlcat(oldfname, inplace,
 				    sizeof(oldfname));
-                if (len > sizeof(oldfname)) {
+                if (len >= sizeof(oldfname)) {
                     errx(1, "%s: name too long", fname);
                 }
 			}
-			len = snprintf(tmpfname, sizeof(tmpfname),
-			    "%s/.!%ld!%s", dirname(fname), (long)getpid(),
-			    basename(fname));
-            if (len >= sizeof(tmpfname)) {
-                errx(1, "%s: name too long", fname);
-            }
-			unlink(tmpfname);
-            if ((outfile = fopen(tmpfname, "w")) == NULL) {
-                err(1, "%s", fname);
-            }
+			int fd;
+			char path[PATH_MAX];
+			const char *slash = strrchr(fname, '/');
+			int prefix = slash ? (int)(slash + 1 - fname) : 0;
+			if (snprintf(path, sizeof(path), "%.*s.sed.XXXXXX",
+			    prefix, fname) >= (int)sizeof(path))
+				errx(1, "%s: name too long", fname);
+			if ((fd = mkstemp(path)) == -1)
+				err(1, "%s", fname);
+			strlcpy(tmpfname, path, sizeof(tmpfname));
+			if ((outfile = fdopen(fd, "w")) == NULL) {
+				close(fd);
+				err(1, "%s", fname);
+			}
 			fchown(fileno(outfile), sb.st_uid, sb.st_gid);
 			fchmod(fileno(outfile), sb.st_mode & ALLPERMS);
 			outfname = tmpfname;
@@ -417,6 +452,12 @@ mf_fgets(SPACE *sp, enum e_spflag spflag)
 		}
 		if ((infile = fopen(fname, "r")) == NULL) {
             warn("%s", fname);
+			if (outfile != NULL && outfile != thread_stdout) {
+				fclose(outfile);
+				outfile = NULL;
+				unlink(tmpfname);
+				*oldfname = *tmpfname = '\0';
+			}
 			rval = 1;
 			continue;
 		}

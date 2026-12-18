@@ -74,10 +74,10 @@ static void	chownerr(const char *);
 static uid_t	id(const char *, const char *);
 static void	usage(void);
 
-static uid_t uid;
-static gid_t gid;
-static int ischown;
-static const char *gname;
+static __thread uid_t uid;
+static __thread gid_t gid;
+static __thread int ischown;
+static __thread const char *gname;
 
 int
 chown_main(int argc, char **argv)
@@ -281,8 +281,8 @@ id(const char *name, const char *type)
 void
 chownerr(const char *file)
 {
-	static uid_t euid = -1;
-	static int ngroups = -1;
+	static __thread uid_t euid = -1;
+	static __thread int ngroups = -1;
 	gid_t groups[NGROUPS_MAX];
 
 	/* Check for chown without being root. */

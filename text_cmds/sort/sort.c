@@ -41,7 +41,7 @@ __FBSDID("$FreeBSD: head/usr.bin/sort/sort.c 289751 2015-10-22 10:57:15Z gabor $
 #include <md5.h>
 #endif
 #include <regex.h>
-#include <signal.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,7 +57,7 @@ __FBSDID("$FreeBSD: head/usr.bin/sort/sort.c 289751 2015-10-22 10:57:15Z gabor $
 
 #ifndef WITHOUT_NLS
 #include <nl_types.h>
-nl_catd sort_catalog;
+__thread nl_catd sort_catalog;
 #endif
 
 #define	OPTIONS	"bcCdfghik:Mmno:RrsS:t:T:uVz"
@@ -65,12 +65,12 @@ nl_catd sort_catalog;
 #define DEFAULT_RANDOM_SORT_SEED_FILE ("/dev/random")
 #define MAX_DEFAULT_RANDOM_SEED_DATA_SIZE (1024)
 
-static bool need_random;
-static const char *random_source = DEFAULT_RANDOM_SORT_SEED_FILE;
-static const void *random_seed;
-static size_t random_seed_size;
+static __thread bool need_random;
+static __thread const char *random_source = DEFAULT_RANDOM_SORT_SEED_FILE;
+static __thread const void *random_seed;
+static __thread size_t random_seed_size;
 
-MD5_CTX md5_ctx;
+__thread MD5_CTX md5_ctx;
 
 /*
  * Default messages to use when NLS is disabled or no catalogue
@@ -100,28 +100,27 @@ const char *nlsstr[] = { "",
       "[--version-sort] [--random-sort [--random-source file]] "
       "[--compress-program program] [file ...]\n" };
 
-struct sort_opts sort_opts_vals;
+__thread struct sort_opts sort_opts_vals;
 
-bool debug_sort;
-bool need_hint;
+__thread bool debug_sort;
+__thread bool need_hint;
 
 #if defined(SORT_THREADS)
 unsigned int ncpu = 1;
 size_t nthreads = 1;
 #endif
 
-static bool gnusort_numeric_compatibility;
+static __thread bool gnusort_numeric_compatibility;
 
-static struct sort_mods default_sort_mods_object;
-struct sort_mods * const default_sort_mods = &default_sort_mods_object;
+__thread struct sort_mods default_sort_mods_object;
 
-static bool print_symbols_on_debug;
+static __thread bool print_symbols_on_debug;
 
 /*
  * Arguments from file (when file0-from option is used:
  */
-static size_t argc_from_file0 = (size_t)-1;
-static char **argv_from_file0;
+static __thread size_t argc_from_file0 = (size_t)-1;
+static __thread char **argv_from_file0;
 
 /*
  * Placeholder symbols for options which have no single-character equivalent
@@ -248,12 +247,9 @@ read_fns_from_file0(const char *fn)
 		if (*line != '\0') {
 			if (argc_from_file0 == (size_t) - 1)
 				argc_from_file0 = 0;
-			++argc_from_file0;
 			argv_from_file0 = sort_realloc(argv_from_file0,
-			    argc_from_file0 * sizeof(char *));
-			if (argv_from_file0 == NULL)
-				err(2, NULL);
-			argv_from_file0[argc_from_file0 - 1] = line;
+			    (argc_from_file0 + 1) * sizeof(char *));
+			argv_from_file0[argc_from_file0++] = line;
 		} else {
 			free(line);
 		}
@@ -384,7 +380,7 @@ set_tmpdir(void)
 
 	td = getenv("TMPDIR");
 	if (td != NULL)
-		tmpdir = sort_strdup(td);
+		tmpdir = td;
 }
 
 /*
@@ -447,74 +443,6 @@ parse_memory_buffer_value(const char *value)
 		}
 		return (membuf);
 	}
-}
-
-/*
- * Signal handler that clears the temporary files.
- */
-static void
-sig_handler(int sig __unused, siginfo_t *siginfo __unused,
-    void *context __unused)
-{
-
-	clear_tmp_files();
-	exit(-1);
-}
-
-/*
- * Set signal handler on panic signals.
- */
-static void
-set_signal_handler(void)
-{
-#if TARGET_OS_IPHONE
-    if (canSetSignal()) {
-#endif
-	struct sigaction sa;
-
-	memset(&sa, 0, sizeof(sa));
-	sa.sa_sigaction = &sig_handler;
-	sa.sa_flags = SA_SIGINFO;
-
-	if (sigaction(SIGTERM, &sa, NULL) < 0) {
-		perror("sigaction");
-		return;
-	}
-	if (sigaction(SIGHUP, &sa, NULL) < 0) {
-		perror("sigaction");
-		return;
-	}
-	if (sigaction(SIGINT, &sa, NULL) < 0) {
-		perror("sigaction");
-		return;
-	}
-	if (sigaction(SIGQUIT, &sa, NULL) < 0) {
-		perror("sigaction");
-		return;
-	}
-	if (sigaction(SIGABRT, &sa, NULL) < 0) {
-		perror("sigaction");
-		return;
-	}
-	if (sigaction(SIGBUS, &sa, NULL) < 0) {
-		perror("sigaction");
-		return;
-	}
-	if (sigaction(SIGSEGV, &sa, NULL) < 0) {
-		perror("sigaction");
-		return;
-	}
-	if (sigaction(SIGUSR1, &sa, NULL) < 0) {
-		perror("sigaction");
-		return;
-	}
-	if (sigaction(SIGUSR2, &sa, NULL) < 0) {
-		perror("sigaction");
-		return;
-	}
-#if TARGET_OS_IPHONE
-    }
-#endif
 }
 
 /*
@@ -975,8 +903,8 @@ set_random_seed(void)
 /*
  * Main function.
  */
-int
-sort_main(int argc, char **argv)
+static int
+sort_run(int argc, char **argv)
 {
 	char *outfile, *real_outfile;
 	int c, result;
@@ -991,10 +919,6 @@ sort_main(int argc, char **argv)
 
 	struct sort_mods *sm = &default_sort_mods_object;
     
-	init_tmp_files();
-
-	set_signal_handler();
-
 	set_hw_params();
 	set_locale();
 	set_tmpdir();
@@ -1059,7 +983,7 @@ sort_main(int argc, char **argv)
 				    parse_memory_buffer_value(optarg);
 				break;
 			case 'T':
-				tmpdir = sort_strdup(optarg);
+				tmpdir = optarg;
 				break;
 			case 't':
 				while (strlen(optarg) > 1) {
@@ -1138,7 +1062,7 @@ sort_main(int argc, char **argv)
 				sort_opts_vals.sort_method = SORT_RADIXSORT;
 				break;
 			case RANDOMSOURCE_OPT:
-				random_source = strdup(optarg);
+				random_source = optarg;
 				break;
 			case COMPRESSPROGRAM_OPT:
 				compress_program = strdup(optarg);
@@ -1251,19 +1175,9 @@ sort_main(int argc, char **argv)
 
 		for(int i = 0; i < argc; ++i) {
 			if (strcmp(argv[i], outfile) == 0) {
-				real_outfile = sort_strdup(outfile);
-				for(;;) {
-					char* tmp = sort_malloc(strlen(outfile) +
-					    strlen(".tmp") + 1);
-
-					strcpy(tmp, outfile);
-					strcpy(tmp + strlen(tmp), ".tmp");
-					sort_free(outfile);
-					outfile = tmp;
-					if (access(outfile, F_OK) < 0)
-						break;
-				}
-				tmp_file_atexit(outfile);
+				real_outfile = outfile;
+				outfile = make_tmp_file(real_outfile);
+				break;
 			}
 		}
 	}
@@ -1324,13 +1238,38 @@ sort_main(int argc, char **argv)
 	}
 
 	if (real_outfile) {
-		unlink(real_outfile);
 		if (rename(outfile, real_outfile) < 0)
 			err(2, NULL);
+		forget_tmp_file(outfile);
 		sort_free(real_outfile);
 	}
 
 	sort_free(outfile);
 
+	return (result);
+}
+
+static void
+cleanup_sort(void *unused)
+{
+	clear_tmp_files();
+	if (argv_from_file0) {
+		for (size_t i = 0; i < argc_from_file0; ++i)
+			free(argv_from_file0[i]);
+		free(argv_from_file0);
+	}
+	sort_free(random_seed);
+	sort_free(keys);
+}
+
+int
+sort_main(int argc, char **argv)
+{
+	int result;
+
+	/* A process-wide signal handler would outlive this command. */
+	pthread_cleanup_push(cleanup_sort, NULL);
+	result = sort_run(argc, argv);
+	pthread_cleanup_pop(1);
 	return (result);
 }

@@ -82,7 +82,7 @@ __RCSID("$FreeBSD: src/bin/mv/mv.c,v 1.39 2002/07/09 17:45:13 johan Exp $");
 #include "pathnames.h"
 #include "ios_error.h"
 
-static int fflg, iflg, nflg, vflg;
+static __thread int fflg, iflg, nflg, vflg;
 
 static int	do_move(char *, char *);
 static int	fastcopy(char *, char *, struct stat *);
@@ -328,8 +328,7 @@ int
 fastcopy(char *from, char *to, struct stat *sbp)
 {
 	struct timeval tval[2];
-	static u_int blen;
-	static char *bp;
+	static __thread char bp[64 * 1024];
 	mode_t oldmode;
 	ssize_t nread;
 	int from_fd, to_fd;
@@ -337,16 +336,6 @@ fastcopy(char *from, char *to, struct stat *sbp)
 	if ((from_fd = open(from, O_RDONLY, 0)) < 0) {
         warn("%s", from);
 		return (1);
-	}
-	if (blen < sbp->st_blksize) {
-		if (bp != NULL)
-			free(bp);
-		if ((bp = malloc((size_t)sbp->st_blksize)) == NULL) {
-			blen = 0;
-            warnx("malloc failed");
-			return (1);
-		}
-		blen = sbp->st_blksize;
 	}
 	while ((to_fd =
 	    open(to, O_CREAT | O_EXCL | O_TRUNC | O_WRONLY, 0)) < 0) {
@@ -377,7 +366,7 @@ fastcopy(char *from, char *to, struct stat *sbp)
                }
        }
 #endif /* __APPLE__ */
-	while ((nread = read(from_fd, bp, (size_t)blen)) > 0)
+	while ((nread = read(from_fd, bp, sizeof(bp))) > 0)
 		if (write(to_fd, bp, (size_t)nread) != nread) {
             warn("%s", to);
 			goto err;

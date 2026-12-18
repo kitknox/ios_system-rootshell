@@ -51,15 +51,15 @@ __FBSDID("$FreeBSD: head/usr.bin/sort/file.c 298089 2016-04-15 22:31:22Z pfg $")
 #include "radixsort.h"
 #include "ios_error.h"
 
-unsigned long long free_memory = 1000000;
-unsigned long long available_free_memory = 1000000;
+__thread unsigned long long free_memory = 1000000;
+__thread unsigned long long available_free_memory = 1000000;
 
-bool use_mmap;
+__thread bool use_mmap;
 
-const char *tmpdir = "/var/tmp";
-const char *compress_program;
+__thread const char *tmpdir = "/var/tmp";
+__thread const char *compress_program;
 
-size_t max_open_files = 16;
+__thread size_t max_open_files = 16;
 
 /*
  * How much space we read from file at once
@@ -107,61 +107,55 @@ struct CLEANABLE_FILE
 /*
  * List header of "cleanable" files list.
  */
-static LIST_HEAD(CLEANABLE_FILES,CLEANABLE_FILE) tmp_files;
-
-/*
- * Semaphore to protect the tmp file list.
- * We use semaphore here because it is signal-safe, according to POSIX.
- * And semaphore does not require pthread library.
- */
-static sem_t tmp_files_sem;
+static __thread LIST_HEAD(CLEANABLE_FILES,CLEANABLE_FILE) tmp_files;
 
 static void mt_sort(struct sort_list *list,
     int (*sort_func)(void *, size_t, size_t,
     int (*)(const void *, const void *)), const char* fn);
 
-/*
- * Init tmp files list
- */
-void
-init_tmp_files(void)
+/* Each command owns its temporary paths, including in-place output. */
+char *
+make_tmp_file(const char *prefix)
 {
+	struct CLEANABLE_FILE *item;
+	char *name;
+	int fd;
 
-	LIST_INIT(&tmp_files);
-	sem_init(&tmp_files_sem, 0, 1);
+	if (asprintf(&name, "%s.XXXXXX", prefix) < 0)
+		err(2, "asprintf");
+	fd = mkstemp(name);
+	if (fd < 0)
+		err(2, "%s", name);
+	close(fd);
+	item = sort_malloc(sizeof(*item));
+	item->fn = sort_strdup(name);
+	LIST_INSERT_HEAD(&tmp_files, item, files);
+	return name;
 }
 
-/*
- * Save name of a tmp file for signal cleanup
- */
 void
-tmp_file_atexit(const char *tmp_file)
-{
-
-	if (tmp_file) {
-		sem_wait(&tmp_files_sem);
-		struct CLEANABLE_FILE *item =
-		    sort_malloc(sizeof(struct CLEANABLE_FILE));
-		item->fn = sort_strdup(tmp_file);
-		LIST_INSERT_HEAD(&tmp_files, item, files);
-		sem_post(&tmp_files_sem);
-	}
-}
-
-/*
- * Clear tmp files
- */
-void
-clear_tmp_files(void)
+forget_tmp_file(const char *fn)
 {
 	struct CLEANABLE_FILE *item;
 
-	sem_wait(&tmp_files_sem);
-	LIST_FOREACH(item,&tmp_files,files) {
-		if ((item) && (item->fn))
-			unlink(item->fn);
+	LIST_FOREACH(item, &tmp_files, files) {
+		if (strcmp(item->fn, fn) == 0) {
+			LIST_REMOVE(item, files);
+			sort_free(item->fn);
+			sort_free(item);
+			break;
+		}
 	}
-	sem_post(&tmp_files_sem);
+}
+
+void
+clear_tmp_files(void)
+{
+	while (!LIST_EMPTY(&tmp_files)) {
+		struct CLEANABLE_FILE *item = LIST_FIRST(&tmp_files);
+		unlink(item->fn);
+		forget_tmp_file(item->fn);
+	}
 }
 
 /*
@@ -174,7 +168,6 @@ file_is_tmp(const char* fn)
 	bool ret = false;
 
 	if (fn) {
-		sem_wait(&tmp_files_sem);
 		LIST_FOREACH(item,&tmp_files,files) {
 			if ((item) && (item->fn))
 				if (strcmp(item->fn, fn) == 0) {
@@ -182,7 +175,6 @@ file_is_tmp(const char* fn)
 					break;
 				}
 		}
-		sem_post(&tmp_files_sem);
 	}
 
 	return (ret);
@@ -194,16 +186,12 @@ file_is_tmp(const char* fn)
 char *
 new_tmp_file_name(void)
 {
-	static size_t tfcounter = 0;
-	static const char *fn = ".bsdsort.";
-	char *ret;
-	size_t sz;
+	char *prefix, *ret;
 
-	sz = strlen(tmpdir) + 1 + strlen(fn) + 32 + 1;
-	ret = sort_malloc(sz);
-
-	sprintf(ret, "%s/%s%d.%lu", tmpdir, fn, (int) getpid(), (unsigned long)(tfcounter++));
-	tmp_file_atexit(ret);
+	if (asprintf(&prefix, "%s/.bsdsort", tmpdir) < 0)
+		err(2, "asprintf");
+	ret = make_tmp_file(prefix);
+	sort_free(prefix);
 	return (ret);
 }
 
@@ -269,8 +257,10 @@ file_list_clean(struct file_list *fl)
 
 			for (i = 0; i < fl->count; i++) {
 				if (fl->fns[i]) {
-					if (fl->tmp)
+					if (fl->tmp) {
 						unlink(fl->fns[i]);
+						forget_tmp_file(fl->fns[i]);
+					}
 					sort_free(fl->fns[i]);
 					fl->fns[i] = 0;
 				}
@@ -543,12 +533,7 @@ openfile(const char *fn, const char *mode)
 	if (strcmp(fn, "-") == 0) {
 		return ((mode && mode[0] == 'r') ? thread_stdin : thread_stdout);
 	} else {
-		mode_t orig_file_mask = 0;
 		int is_tmp = file_is_tmp(fn);
-
-		if (is_tmp && (mode[0] == 'w'))
-			orig_file_mask = umask(S_IWGRP | S_IWOTH |
-			    S_IRGRP | S_IROTH);
 
 		if (is_tmp && (compress_program != NULL)) {
 			char *cmd;
@@ -577,8 +562,6 @@ openfile(const char *fn, const char *mode)
 			if ((file = fopen(fn, mode)) == NULL)
 				err(2, NULL);
 
-		if (is_tmp && (mode[0] == 'w'))
-			umask(orig_file_mask);
 	}
 
 	return (file);
@@ -1177,8 +1160,10 @@ shrink_file_list(struct file_list *fl)
 			if (fl->tmp) {
 				size_t i;
 
-				for (i = 0; i < num; i++)
+				for (i = 0; i < num; i++) {
 					unlink(fl->fns[indx + i]);
+					forget_tmp_file(fl->fns[indx + i]);
+				}
 			}
 			file_list_add(&new_fl, fnew, false);
 			indx += num;

@@ -61,7 +61,8 @@ __FBSDID("$FreeBSD: src/usr.bin/grep/util.c,v 1.19 2011/12/07 12:25:28 gabor Exp
 #include "grep.h"
 #include "ios_error.h"
 
-static __thread int	 linesqueued;
+static __thread unsigned long long skipped;
+static __thread bool new_file;
 static int	 procline(struct str *l, int);
 
 bool
@@ -225,8 +226,9 @@ procfile(const char *fn)
 	strcpy(ln.file, fn);
 	ln.line_no = 0;
 	ln.len = 0;
-	linesqueued = 0;
+	skipped = 0;
 	tail = 0;
+	new_file = true;
 	ln.off = -1;
 
 	for (c = 0;  c == 0 || !(lflag || qflag); ) {
@@ -249,10 +251,7 @@ procfile(const char *fn)
 			return (0);
 		}
 		/* Process the file line-by-line */
-		if ((t = procline(&ln, f->binary)) == 0 && Bflag > 0) {
-			enqueue(&ln);
-			linesqueued++;
-		}
+		t = procline(&ln, f->binary);
 		c += t;
 		if (mflag && mcount <= 0)
 			break;
@@ -460,27 +459,24 @@ procline(struct str *l, int nottext)
 	/* Dealing with the context */
 	if ((tail || c) && !cflag && !qflag && !lflag && !Lflag) {
 		if (c) {
-			if (!first && !prev && !tail && Aflag)
+			if (!first && (Aflag || Bflag) && (new_file || skipped > Bflag))
 				fprintf(thread_stdout, "--\n");
+			first = new_file = false;
 			tail = Aflag;
-			if (Bflag > 0) {
-				if (!first && !prev)
-					fprintf(thread_stdout, "--\n");
+			if (Bflag > 0)
 				printqueue();
-			}
-			linesqueued = 0;
+			skipped = 0;
 			printline(l, ':', matches, m);
 		} else {
 			printline(l, '-', matches, m);
 			tail--;
 		}
+	} else if (!c && (Aflag || Bflag) && !cflag && !qflag && !lflag && !Lflag) {
+		/* Only lines not already printed can be before-context. */
+		if (Bflag)
+			enqueue(l);
+		++skipped;
 	}
-
-	if (c) {
-		prev = true;
-		first = false;
-	} else
-		prev = false;
 
 #ifdef __APPLE__
 	free(matches);
