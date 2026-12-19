@@ -442,9 +442,14 @@ apnoacl:
 		}
 #endif /* __APPLE__*/
 	}
-    if (errno) {
-		err(1, "fts_read");
-    }
+	if (errno) {
+		warn("fts_read");
+		rval = 1;
+	}
+	if (fts_close(ftsp) != 0) {
+		warn("fts_close");
+		rval = 1;
+	}
 #ifdef __APPLE__
 	if (acl_input)
 		acl_free(acl_input);

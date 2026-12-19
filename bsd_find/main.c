@@ -52,7 +52,6 @@ __FBSDID("$FreeBSD$");
 
 #include <err.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <fts.h>
 #include <locale.h>
 #include <regex.h>
@@ -65,7 +64,6 @@ __FBSDID("$FreeBSD$");
 #include "ios_error.h"
 
 __thread time_t now;			/* time find was run */
-__thread int dotfd;			/* starting directory */
 __thread int ftsoptions;			/* options for the ftsopen(3) call */
 __thread int ignore_readdir_race;	/* ignore readdir race */
 __thread int isdepth;			/* do directories on post-order visit */
@@ -165,15 +163,14 @@ find_main(int argc, char *argv[])
 		usage();
 	*p = NULL;
 
-	dotfd = open(".", O_RDONLY | O_CLOEXEC, 0);
-	if (dotfd < 0) {
-		ftsoptions |= FTS_NOCHDIR;
-	}
+	/* Never change the host process's working directory. */
+	ftsoptions |= FTS_NOCHDIR;
 
-    // iOS: force FTS_NOCHDIR for exec commands. Slower, but no bugs.
-    ftsoptions |= FTS_NOCHDIR;
-    
-	exit(find_execute(find_formplan(argv), start));
+	int result;
+	pthread_cleanup_push(find_cleanup, NULL);
+	result = find_execute(find_formplan(argv), start);
+	pthread_cleanup_pop(1);
+	return result;
 }
 
 static void

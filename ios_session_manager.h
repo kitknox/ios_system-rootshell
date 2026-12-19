@@ -19,6 +19,20 @@
 extern "C" {
 #endif
 
+// Async dispatch, its workers and pipeline stages share one cancellation
+// scope. Its flag and wake byte survive reuse of the surrounding session.
+typedef struct ios_cancel_scope {
+    _Atomic(bool) requested;
+    int read_fd, write_fd;
+    _Atomic(unsigned) refs;
+    struct ios_cancel_scope *next;
+} ios_cancel_scope_t;
+
+extern __thread ios_cancel_scope_t *ios_current_cancel;
+ios_cancel_scope_t *ios_cancel_capture(void);
+void ios_cancel_release(ios_cancel_scope_t *scope);
+void ios_cancel_request(ios_cancel_scope_t *scope);
+
 // Forward declarations
 typedef struct _sessionParameters sessionParameters;
 typedef struct _ios_session_ref ios_session_ref_t;
@@ -51,9 +65,7 @@ typedef struct _sessionParameters {
     bool activePager;
 
     // Cooperative cancellation
-    _Atomic(bool) cancel_requested; // Set by ios_kill; commands check this to exit
-    int cancel_pipe_read_fd;        // Read end for cooperative cancellation wakeups
-    int cancel_pipe_write_fd;       // Write end for cooperative cancellation wakeups
+    ios_cancel_scope_t cancel;       // Session wakeup and list of active async commands
 
     // New thread-safety fields
     pthread_rwlock_t rwlock;       // Fine-grained per-session lock
@@ -204,6 +216,8 @@ void ios_session_cleanup_params(sessionParameters* sp);
  * @return 0 on success, -1 on error
  */
 int ios_session_request_cancel(sessionParameters* session);
+ios_cancel_scope_t *ios_session_begin_async(sessionParameters *session);
+void ios_session_end_async(sessionParameters *session, ios_cancel_scope_t *scope);
 
 /**
  * Clear cooperative cancellation state for a session and drain wake bytes.

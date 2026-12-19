@@ -199,9 +199,14 @@ chflags_main(int argc, char *argv[])
 			(void)fprintf(thread_stdout, "\n");
 		}
 	}
-    if (errno) {
-		err(1, "fts_read");
-    }
+	if (errno) {
+		warn("fts_read");
+		rval = 1;
+	}
+	if (fts_close(ftsp) != 0) {
+		warn("fts_close");
+		rval = 1;
+	}
 	exit(rval);
 }
 

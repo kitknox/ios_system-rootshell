@@ -1,5 +1,7 @@
 #import <ios_system/ios_system.h>
 #include <assert.h>
+#include <mach/mach.h>
+#include <poll.h>
 #include <signal.h>
 #include <locale.h>
 #include <fcntl.h>
@@ -172,6 +174,10 @@ static void pathTests(void) {
 }
 
 static void argumentTests(void) {
+    for (NSString *command in @[@"tail -n", @"tail -c", @"tail -b"]) {
+        assert(ios_system(command.UTF8String) == 1);
+    }
+    expect(@"tail -n1 data", @"x\n");
     execute(@"cat data | tail -n 1152921504606846976", NO);
     execute(@"tail -n ' -2' data", NO);
     execute(@"tail -n -9223372036854775808 data", NO);
@@ -362,6 +368,184 @@ static void copies(void) {
     puts("Concurrent copies passed");
 }
 
+static int openDescriptors(void) {
+    int count = 0;
+    for (int fd = 0; fd < 4096; ++fd)
+        if (fcntl(fd, F_GETFD) >= 0) ++count;
+    return count;
+}
+
+static size_t residentBytes(void) {
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    assert(task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS);
+    return info.resident_size;
+}
+
+static void resourceTests(void) {
+    put(@"lines", @"first\nlast\nlast\n");
+    put(@"empty", @"");
+    expect(@"uniq empty", @"");
+    expect(@"tail -n 1 lines", @"last\n");
+    expect(@"uniq lines", @"first\nlast\n");
+    expect(@"uniq lines dedup", @"");
+    assert([readFile(@"dedup") isEqualToString:@"first\nlast\n"]);
+    expect(@"find lines -exec echo {} + -quit", @"lines\n");
+    expect(@"find lines -regex 'lines' -exec echo {} \\;", @"lines\n");
+    const char *commands[] = {
+        "find lines", "find lines -exec echo {} +", "tail -n 1 lines", "uniq lines"
+    };
+    FILE *sink = tmpfile();
+    assert(sink);
+    ios_setStreams(stdin, sink, stderr);
+    for (int i = 0; i < 4; ++i) assert(ios_system(commands[i]) == 0);
+    int before = openDescriptors();
+    size_t initial = residentBytes();
+    for (int round = 0; round < 200; ++round) {
+        @autoreleasepool {
+            for (int i = 0; i < 4; ++i) assert(ios_system(commands[i]) == 0);
+        }
+    }
+    int after = openDescriptors();
+    size_t final = residentBytes();
+    ios_setStreams(stdin, stdout, stderr);
+    fclose(sink);
+    printf("200 rounds: %d -> %d descriptors, %.1f -> %.1f MiB resident\n",
+           before, after, initial / 1048576., final / 1048576.);
+    assert(before == after);
+#if !__has_feature(address_sanitizer)
+    assert(final < initial + 32 * 1024 * 1024);
+#endif
+
+    for (NSString *dir in @[@"old", @"new"]) {
+        assert([NSFileManager.defaultManager createDirectoryAtPath:path(dir)
+            withIntermediateDirectories:NO attributes:nil error:NULL]);
+        for (int i = 0; i < 60; ++i)
+            put([NSString stringWithFormat:@"%@/%d", dir, i], [dir stringByAppendingString:@"\n"]);
+    }
+    expect(@"chmod -R u+rw old", @"");
+    NSString *diff = execute(@"diff -ru old new", NO);
+    assert([diff componentsSeparatedByString:@"\n-old\n+new\n"].count == 61);
+    NSMutableString *old = [NSMutableString string], *new = [NSMutableString string];
+    for (int i = 0; i < 150; ++i) {
+        [old appendFormat:@"old\nshared%d\n", i];
+        [new appendFormat:@"new\nshared%d\n", i];
+    }
+    put(@"old/large", old);
+    put(@"new/large", new);
+    diff = execute(@"diff -u old/large new/large", NO);
+    assert([diff componentsSeparatedByString:@"\n-old\n+new\n"].count == 151);
+    puts("Recursive and large unified diffs passed");
+}
+
+static void dateTests(void) {
+    NSString *saved = getenv("TZ") ? @(getenv("TZ")) : nil;
+    execute(@"date -u -r 99999999999999999", NO);
+    assert(saved ? getenv("TZ") && [saved isEqualToString:@(getenv("TZ"))] : !getenv("TZ"));
+    expect(@"date -u -r 0 '+%F %T %Z %z %s'", @"1970-01-01 00:00:00 UTC +0000 0\n");
+    expect(@"TZ=UTC-5:30 date -r 0 '+%T %z %s'", @"05:30:00 +0530 0\n");
+    expect(@"TZ=America/New_York date -r 0 '+%F %T %z %s'", @"1969-12-31 19:00:00 -0500 0\n");
+    expect(@"TZ=America/New_York date -r 0 -v+6m '+%F %T %z'", @"1970-06-30 19:00:00 -0400\n");
+    expect(@"TZ=America/New_York date -u -r 0 -v+1d '+%T %s'", @"00:00:00 86400\n");
+    for (NSString *base in @[@"1704067200", @"1719792000"]) {
+        NSString *cmd = [NSString stringWithFormat:
+            @"TZ=America/New_York date -j -r %@ -f '%%F %%T' '2024-03-10 02:30:00' '+%%F %%T %%z'", base];
+        expect(cmd, @"2024-03-10 03:30:00 -0400\n");
+    }
+    expect(@"TZ=America/New_York date -j -r 0 -f '%F %T' '2024-11-03 01:30:00' '+%T %z'",
+           @"01:30:00 -0400\n");
+    expect(@"date -ju -r 0 -f %F 2001-01-01 +%F", @"2001-01-01\n");
+    assert(saved ? getenv("TZ") && [saved isEqualToString:@(getenv("TZ"))] : !getenv("TZ"));
+    puts("Command-local time zones passed");
+}
+
+static dispatch_semaphore_t started, resumeWorker, finished;
+static int pendingRuns;
+
+static int testCommand(int argc, char **argv) {
+    assert(argc >= 2);
+    if (!strcmp(argv[1], "cancel")) {
+        assert(ios_kill() == 0);
+    } else if (!strcmp(argv[1], "pending")) {
+        ++pendingRuns;
+    } else {
+        struct pollfd wake = { .fd = ios_sessionCancelFD(), .events = POLLIN };
+        assert(wake.fd >= 0);
+        dispatch_semaphore_signal(started);
+        assert(dispatch_semaphore_wait(resumeWorker, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+        assert(ios_sessionCancelRequested());
+        assert(poll(&wake, 1, 0) == 1 && (wake.revents & POLLIN));
+        fprintf(thread_stdout, "worker finished\n");
+    }
+    return 0;
+}
+
+static void completion(ios_command_t *cmd, int code, void *data) {
+    assert(ios_command_get_status(cmd) == IOS_CMD_TIMEOUT && code == -1);
+    dispatch_semaphore_signal(finished);
+}
+
+static void cancellationTests(void) {
+    // Replace a known command in this test process to control the precise
+    // point of cancellation, after one path was already queued for -exec +.
+    registerCommandFunction(@"touch", testCommand);
+    assert(ios_system("find lines -exec touch pending {} + -exec touch cancel \\;") == 130);
+    assert(pendingRuns == 0);
+    expect(@"find lines -exec touch pending {} +", @"");
+    assert(pendingRuns == 1);
+
+    started = dispatch_semaphore_create(0);
+    resumeWorker = dispatch_semaphore_create(0);
+    finished = dispatch_semaphore_create(0);
+    ios_async_options_t opts = ios_async_default_options();
+    opts.timeout_ms = 200;
+    opts.session = (void *)&A;
+    opts.callback = completion;
+    opts.output = opts.error = tmpfile();
+    assert(opts.output);
+    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    ios_command_t *cmd = ios_system_async("touch block", &opts);
+    assert(cmd);
+    assert(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
+    assert(ios_command_wait(cmd) == -1);
+    uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC) - start;
+    assert(elapsed >= 200 * NSEC_PER_MSEC && elapsed < 2 * NSEC_PER_SEC);
+    assert(ios_command_get_status(cmd) == IOS_CMD_TIMEOUT);
+    assert(ios_command_wait(cmd) == -1);
+    fclose(opts.output);
+    // Reuse the session before the old worker is allowed to notice its
+    // cancellation. Both its flag and the original poll fd must stay set.
+    expect(@"echo overlapping", @"overlapping\n");
+    dispatch_semaphore_signal(resumeWorker);
+    assert(dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
+    assert(ios_command_wait(cmd) == -1);
+    ios_command_release(cmd);
+    opts.output = opts.error = NULL;
+    assert(ios_system_timeout("touch pending", &opts, 0) == -1);
+    assert(dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
+    assert(pendingRuns == 1);
+
+    // A real command blocked in poll should wake up, close its input and
+    // kqueue, and allow the next command in the same session to proceed.
+    int before = openDescriptors();
+    cmd = ios_system_async("tail -f -n 0 lines", &opts);
+    assert(cmd);
+    int code = 0;
+    start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    while (!ios_command_try_wait(cmd, &code)) {
+        assert(clock_gettime_nsec_np(CLOCK_MONOTONIC) - start < 2 * NSEC_PER_SEC);
+        usleep(1000);
+    }
+    assert(code == -1 && ios_command_get_status(cmd) == IOS_CMD_TIMEOUT);
+    ios_command_release(cmd);
+    assert(dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+    assert(openDescriptors() == before);
+    opts.callback = NULL;
+    assert(ios_system_timeout("uniq empty", &opts, 2000) == 0);
+    expect(@"echo next", @"next\n");
+    printf("Pending batch cancellation and timed wait passed (%.1f ms)\n", elapsed / 1e6);
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         alarm(120);
@@ -381,6 +565,9 @@ int main(int argc, char **argv) {
         consecutiveRuns();
         pipelines();
         copies();
+        resourceTests();
+        dateTests();
+        cancellationTests();
     }
     return 0;
 }

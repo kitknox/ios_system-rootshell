@@ -64,9 +64,9 @@ static const char rcsid[] =
 #include <wctype.h>
 #include "ios_error.h"
 
-static int cflag, dflag, uflag, iflag;
-static long numchars, numfields;
-static int repeats;
+static __thread int cflag, dflag, uflag, iflag;
+static __thread long numchars, numfields;
+static __thread int repeats;
 
 static FILE	*file(const char *, const char *);
 static wchar_t	*convert(const char *);
@@ -76,25 +76,33 @@ static wchar_t	*skip(wchar_t *);
 static void	 obsolete(char *[]);
 static void	 usage(void);
 
-static void
-strerror_init(void)
-{
+struct uniq_state {
+	FILE *ifp, *ofp;
+	char *prevline, *thisline;
+	wchar_t *tprev, *tthis;
+};
 
-	/*
-	 * Cache NLS data before entering capability mode.
-	 * XXXPJD: There should be strerror_init() and strsignal_init() in libc.
-	 */
-	(void)catopen("libc", NL_CAT_LOCALE);
+static void
+uniq_cleanup(void *arg)
+{
+	struct uniq_state *s = arg;
+	free(s->prevline);
+	free(s->thisline);
+	free(s->tprev);
+	free(s->tthis);
+	if (s->ifp && s->ifp != thread_stdin)
+		fclose(s->ifp);
+	if (s->ofp && s->ofp != thread_stdout)
+		fclose(s->ofp);
 }
 
 int
 uniq_main (int argc, char *argv[])
 {
-	wchar_t *tprev, *tthis;
-	FILE *ifp, *ofp;
+	struct uniq_state state = {0};
 	int ch, comp;
 	size_t prevbuflen, thisbuflen, b1;
-	char *prevline, *thisline, *p;
+	char *p;
 	const char *ifn;
 #ifndef __APPLE__
 	cap_rights_t rights;
@@ -153,21 +161,22 @@ uniq_main (int argc, char *argv[])
 	if (argc > 2)
 		usage();
 
-	ifp = thread_stdin;
+	pthread_cleanup_push(uniq_cleanup, &state);
+	state.ifp = thread_stdin;
 	ifn = "stdin";
-	ofp = thread_stdout;
+	state.ofp = thread_stdout;
 	if (argc > 0 && strcmp(argv[0], "-") != 0)
-		ifp = file(ifn = argv[0], "r");
+		state.ifp = file(ifn = argv[0], "r");
 #ifndef __APPLE__
 	cap_rights_init(&rights, CAP_FSTAT, CAP_READ);
-	if (cap_rights_limit(fileno(ifp), &rights) < 0 && errno != ENOSYS)
+	if (cap_rights_limit(fileno(state.ifp), &rights) < 0 && errno != ENOSYS)
 		err(1, "unable to limit rights for %s", ifn);
 	cap_rights_init(&rights, CAP_FSTAT, CAP_WRITE);
 	if (argc > 1)
-		ofp = file(argv[1], "w");
+		state.ofp = file(argv[1], "w");
 	else
 		cap_rights_set(&rights, CAP_IOCTL);
-	if (cap_rights_limit(fileno(ofp), &rights) < 0 && errno != ENOSYS) {
+	if (cap_rights_limit(fileno(state.ofp), &rights) < 0 && errno != ENOSYS) {
 		err(1, "unable to limit rights for %s",
 		    argc > 1 ? argv[1] : "stdout");
 	}
@@ -176,73 +185,72 @@ uniq_main (int argc, char *argv[])
 
 		cmd = TIOCGETA; /* required by isatty(3) in printf(3) */
 
-		if (cap_ioctls_limit(fileno(ofp), &cmd, 1) < 0 &&
+		if (cap_ioctls_limit(fileno(state.ofp), &cmd, 1) < 0 &&
 		    errno != ENOSYS) {
 			err(1, "unable to limit ioctls for %s",
 			    argc > 1 ? argv[1] : "stdout");
 		}
 	}
 
-	strerror_init();
 	if (cap_enter() < 0 && errno != ENOSYS)
 		err(1, "unable to enter capability mode");
 #else
 	if (argc > 1)
-		ofp = file(argv[1], "w");
-	strerror_init();
+		state.ofp = file(argv[1], "w");
 #endif
 
 	prevbuflen = thisbuflen = 0;
-	prevline = thisline = NULL;
 
-	if (getline(&prevline, &prevbuflen, ifp) < 0) {
-		if (ferror(ifp))
+	if (getline(&state.prevline, &prevbuflen, state.ifp) < 0) {
+		if (ferror(state.ifp))
 			err(1, "%s", ifn);
-		exit(0);
+		goto done;
 	}
-	tprev = convert(prevline);
+	state.tprev = convert(state.prevline);
 
 	if (!cflag && uflag && dflag)
-		show(ofp, prevline);
+		show(state.ofp, state.prevline);
 
-	tthis = NULL;
-	while (getline(&thisline, &thisbuflen, ifp) >= 0) {
-		if (tthis != NULL)
-			free(tthis);
-		tthis = convert(thisline);
+	state.tthis = NULL;
+	while (getline(&state.thisline, &thisbuflen, state.ifp) >= 0) {
+		free(state.tthis);
+		state.tthis = NULL;
+		state.tthis = convert(state.thisline);
 
-		if (tthis == NULL && tprev == NULL)
-			comp = inlcmp(thisline, prevline);
-		else if (tthis == NULL || tprev == NULL)
+		if (state.tthis == NULL && state.tprev == NULL)
+			comp = inlcmp(state.thisline, state.prevline);
+		else if (state.tthis == NULL || state.tprev == NULL)
 			comp = 1;
 		else
-			comp = wcscoll(tthis, tprev);
+			comp = wcscoll(state.tthis, state.tprev);
 
 		if (comp) {
 			/* If different, print; set previous to new value. */
 			if (cflag || !dflag || !uflag)
-				show(ofp, prevline);
-			p = prevline;
+				show(state.ofp, state.prevline);
+			p = state.prevline;
 			b1 = prevbuflen;
-			prevline = thisline;
+			state.prevline = state.thisline;
 			prevbuflen = thisbuflen;
-			if (tprev != NULL)
-				free(tprev);
-			tprev = tthis;
+			if (state.tprev != NULL)
+				free(state.tprev);
+			state.tprev = state.tthis;
 			if (!cflag && uflag && dflag)
-				show(ofp, prevline);
-			thisline = p;
+				show(state.ofp, state.prevline);
+			state.thisline = p;
 			thisbuflen = b1;
-			tthis = NULL;
+			state.tthis = NULL;
 			repeats = 0;
 		} else
 			++repeats;
 	}
-	if (ferror(ifp))
+	if (ferror(state.ifp))
 		err(1, "%s", ifn);
 	if (cflag || !dflag || !uflag)
-		show(ofp, prevline);
-	exit(0);
+		show(state.ofp, state.prevline);
+done:
+	pthread_cleanup_pop(1);
+	return 0;
 }
 
 static wchar_t *

@@ -62,6 +62,7 @@ __FBSDID("$FreeBSD$");
 #define COMPAT_MODE(a,b) (1)
 #endif /* __APPLE__ */
 
+#include <CoreFoundation/CoreFoundation.h>
 #include "extern.h"
 #include "vary.h"
 #include <errno.h>
@@ -75,9 +76,9 @@ __FBSDID("$FreeBSD$");
 #define st_mtim st_mtimespec
 #endif
 
-static time_t tval;
+static __thread time_t tval;
 __thread int retval;
-static int unix2003_std;	/* to determine legacy vs std mode */
+static __thread int unix2003_std;	/* to determine legacy vs std mode */
 
 static void setthetime(const char *, const char *, int, int);
 static void badformat(void);
@@ -85,12 +86,151 @@ static void usage(void);
 
 static const char *rfc2822_format = "%a, %d %b %Y %T %z";
 
-// iOS: store the previous value of TZ, and restore it at the end
-#undef setenv
-#undef unsetenv
-#undef getenv
-char* local_TZ;
-char* global_TZ;
+/* libc's TZ is process-wide. Resolve explicit zones on this worker only. */
+static __thread CFTimeZoneRef zone;
+static __thread char abbreviation[64];
+static __thread bool explicit_zone;
+static __thread long fixed_offset;
+
+static void
+date_cleanup(void *arg)
+{
+	vary_destroy(*(struct vary **)arg);
+	if (zone)
+		CFRelease(zone);
+}
+
+static void
+select_zone(const char *name)
+{
+	if (!name)
+		return;
+	explicit_zone = true;
+	if (*name == ':')
+		++name;
+	if (!*name || !strcmp(name, "UTC") || !strcmp(name, "UTC0")) {
+		strlcpy(abbreviation, "UTC", sizeof(abbreviation));
+		return;
+	}
+
+	/* POSIX fixed offsets count hours west of Greenwich. */
+	const char *offset = name;
+	while (isalpha((unsigned char)*offset))
+		++offset;
+	int hours, minutes = 0, seconds = 0, used = 0;
+	const char *digits = offset + (*offset == '+' || *offset == '-');
+	if (offset - name >= 3 && (size_t)(offset - name) < sizeof(abbreviation) &&
+	    (sscanf(digits, "%2d:%2d:%2d%n", &hours, &minutes, &seconds, &used) == 3 ||
+	     sscanf(digits, "%2d:%2d%n", &hours, &minutes, &used) == 2 ||
+	     sscanf(digits, "%2d%n", &hours, &used) == 1) && !digits[used] &&
+	    hours <= 24 && minutes < 60 && seconds < 60) {
+		strlcpy(abbreviation, name, offset - name + 1);
+		fixed_offset = (*offset == '-' ? 1 : -1) * (hours * 3600 + minutes * 60 + seconds);
+		return;
+	}
+
+	CFStringRef id = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
+	if (id) {
+		zone = CFTimeZoneCreateWithName(NULL, id, true);
+		CFRelease(id);
+	}
+	if (!zone)
+		errx(1, "unknown time zone: %s", name);
+}
+
+static long
+zone_offset(time_t seconds)
+{
+	return zone ? (long)CFTimeZoneGetSecondsFromGMT(zone,
+	    seconds - kCFAbsoluteTimeIntervalSince1970) : fixed_offset;
+}
+
+static void
+date_localtime(time_t seconds, struct tm *lt)
+{
+	if (!explicit_zone) {
+		if (!localtime_r(&seconds, lt))
+			err(1, "localtime");
+		return;
+	}
+	long offset = zone_offset(seconds);
+	time_t wall;
+	if (__builtin_add_overflow(seconds, offset, &wall) || !gmtime_r(&wall, lt))
+		errx(1, "time out of range");
+	if (zone) {
+		CFAbsoluteTime at = seconds - kCFAbsoluteTimeIntervalSince1970;
+		lt->tm_isdst = CFTimeZoneIsDaylightSavingTime(zone, at);
+		CFStringRef label = CFTimeZoneCopyAbbreviation(zone, at);
+		if (!label || !CFStringGetCString(label, abbreviation, sizeof(abbreviation),
+		    kCFStringEncodingUTF8))
+			abbreviation[0] = '\0';
+		if (label)
+			CFRelease(label);
+	}
+	lt->tm_gmtoff = offset;
+	lt->tm_zone = abbreviation;
+}
+
+time_t
+date_mktime(struct tm *lt)
+{
+	if (!explicit_zone)
+		return mktime(lt);
+	/* Normalize calendar fields in UTC, then resolve the offset at the
+	 * requested wall time. Hour adjustments can cross a DST transition. */
+	long offset = lt->tm_gmtoff;
+	int isdst = lt->tm_isdst;
+	time_t wall = timegm(lt);
+	time_t result = wall - offset;
+	if (isdst < 0 && zone) {
+		/* Resolve wall-clock input independently of the base date's DST.
+		 * Try the offsets on either side of a possible transition. If
+		 * both match, use the first occurrence. If neither matches, the
+		 * pre-transition offset advances through the gap by its size. */
+		long before = zone_offset(wall - 86400);
+		long after = zone_offset(wall + 86400);
+		result = wall - before;
+		if (before != after && zone_offset(result) != before &&
+		    zone_offset(wall - after) == after)
+			result = wall - after;
+	}
+	date_localtime(result, lt);
+	return result;
+}
+
+/* Darwin strftime consults the process zone for %s and %z. Preserve
+ * escaped percent signs and let libc handle the remaining directives. */
+static void
+date_format(char *buf, size_t size, const char *format, struct tm *lt)
+{
+	char expanded[4096];
+	if (explicit_zone && (strstr(format, "%s") || strstr(format, "%z"))) {
+		struct tm copy = *lt;
+		time_t epoch = timegm(&copy) - lt->tm_gmtoff;
+		size_t n = 0;
+		while (*format) {
+			if (n + 24 >= sizeof(expanded))
+				errx(1, "format too long");
+			if (format[0] == '%' && format[1] == 's') {
+				n += snprintf(expanded + n, sizeof(expanded) - n, "%lld", (long long)epoch);
+				format += 2;
+			} else if (format[0] == '%' && format[1] == 'z') {
+				long minutes = labs(lt->tm_gmtoff) / 60;
+				n += snprintf(expanded + n, sizeof(expanded) - n, "%c%02ld%02ld",
+				    lt->tm_gmtoff < 0 ? '-' : '+', minutes / 60, minutes % 60);
+				format += 2;
+			} else {
+				if (format[0] == '%' && format[1] == '%')
+					expanded[n++] = *format++;
+				expanded[n++] = *format++;
+			}
+		}
+		expanded[n] = '\0';
+		format = expanded;
+	}
+	if (!strftime(buf, size, format, lt))
+		buf[0] = '\0';
+}
 
 int
 date_main(int argc, char *argv[])
@@ -118,13 +258,8 @@ date_main(int argc, char *argv[])
 	jflag = nflag = Rflag = 0;
     optind = 1; opterr = 1; optreset = 1;
 	set_timezone = 0;
-    // iOS: strftime uses TZ from the real environment, not from ours:
-    global_TZ = getenv("TZ"); // so we can restore it later
-    local_TZ = ios_getenv("TZ");
-    if (local_TZ)
-        setenv("TZ", local_TZ, 1);
-    else
-        unsetenv("TZ");
+	const char *tz_name = getenv("TZ");
+	pthread_cleanup_push(date_cleanup, &v);
 	while ((ch = getopt(argc, argv, "d:f:jnRr:t:uv:")) != -1)
 		switch((char)ch) {
 		case 'd':		/* daylight savings time */
@@ -163,7 +298,7 @@ date_main(int argc, char *argv[])
 			set_timezone = 1;
 			break;
 		case 'u':		/* do everything in UTC */
-			(void)setenv("TZ", "UTC0", 1);
+			tz_name = "UTC0";
 			break;
 		case 'v':
 			v = vary_append(v, optarg);
@@ -171,6 +306,7 @@ date_main(int argc, char *argv[])
 		default:
 			usage();
 		}
+	select_zone(tz_name);
 	argc -= optind;
 	argv += optind;
 
@@ -206,24 +342,13 @@ date_main(int argc, char *argv[])
 	if (*argv && **argv == '+')
 		format = *argv + 1;
 
-#ifdef __APPLE__
-	/* 7999711 */
-	struct tm *ltp = localtime(&tval);
-	if (ltp == NULL) {
-		err(1, "localtime");
-	}
-	lt = *ltp;
-#else
-	lt = *localtime(&tval);
-#endif
+	date_localtime(tval, &lt);
 	badv = vary_apply(v, &lt);
 	if (badv) {
 		fprintf(thread_stderr, "%s: Cannot apply date adjustment\n",
 			badv->arg);
-		vary_destroy(v);
 		usage();
 	}
-	vary_destroy(v);
 
 	if (format == rfc2822_format)
 		/*
@@ -232,12 +357,8 @@ date_main(int argc, char *argv[])
 		 */
 		setlocale(LC_TIME, "C");
 
-	(void)strftime(buf, sizeof(buf), format, &lt);
+	date_format(buf, sizeof(buf), format, &lt);
 	(void)fprintf(thread_stdout, "%s\n", buf);
-    if (global_TZ)
-        setenv("TZ", global_TZ, 1); // restore global value of TZ
-    else
-        unsetenv("TZ");
     if (fflush(thread_stdout)) {
 		err(1, "stdout");
     }
@@ -246,6 +367,7 @@ date_main(int argc, char *argv[])
 	 * determined by netsetval(), a return value 2 is set, which is
 	 * only propagated back to shell in legacy mode.
 	 */
+	pthread_cleanup_pop(1);
 	if (unix2003_std)
 		exit(0);
 	exit(retval);
@@ -258,13 +380,13 @@ static void
 setthetime(const char *fmt, const char *p, int jflag, int nflag)
 {
 	struct utmpx utx;
-	struct tm *lt;
+	struct tm local, *lt = &local;
 	struct timeval tv;
 	const char *dot, *t;
 	int century;
 	size_t length;
 
-	lt = localtime(&tval);
+	date_localtime(tval, lt);
 	lt->tm_isdst = -1;		/* divine correct DST */
 
 	if (fmt != NULL) {
@@ -343,7 +465,7 @@ setthetime(const char *fmt, const char *p, int jflag, int nflag)
 	}
 
 	/* convert broken-down time to GMT clock time */
-    if ((tval = mktime(lt)) == -1) {
+    if ((tval = date_mktime(lt)) == -1) {
 		errx(1, "nonexistent time");
     }
 
@@ -387,9 +509,5 @@ usage(void)
 	    "[-f fmt date | [[[mm]dd]HH]MM[[cc]yy][.ss]] [+format]" :
 	    "            "
 	    "[-f fmt date | [[[[[cc]yy]mm]dd]HH]MM[.ss]] [+format]");
-    if (global_TZ)
-        setenv("TZ", global_TZ, 1); // restore global value of TZ
-    else
-        unsetenv("TZ");
 	exit(1);
 }

@@ -7,6 +7,7 @@
 #include "ios_shell_words.h"
 #include "ios_shell_parser.h"
 #include "ios_env_manager.h"
+#include "ios_session_manager.h"
 #include <errno.h>
 #include <fcntl.h>
 #include "ios_system.h"
@@ -25,6 +26,7 @@
 // Pipeline stage structure
 struct _ios_pipeline_stage {
     ios_env_t *environment;
+    ios_cancel_scope_t *cancel;
     char* command;                          // Command string
     FILE* stdin_stream;                     // Input stream
     FILE* stdout_stream;                    // Output stream
@@ -59,6 +61,7 @@ struct _ios_pipeline {
 static void* pipeline_stage_thread(void* arg) {
     ios_pipeline_stage_t* stage = (ios_pipeline_stage_t*)arg;
 
+    ios_current_cancel = stage->cancel; // Borrowed until the stage is joined.
     // Mark as running
     atomic_store(&stage->status, IOS_STAGE_RUNNING);
 
@@ -227,6 +230,7 @@ ios_pipeline_t* ios_pipeline_execute(const char* command, const ios_pipeline_opt
     }
     for (int i = 0; i < pipeline->num_stages; i++) {
         ios_pipeline_stage_t *stage = &pipeline->stages[i];
+        stage->cancel = ios_cancel_capture();
         stage->environment = ios_env_snapshot();
         if (!stage->environment) goto fail;
 
@@ -420,6 +424,7 @@ void ios_pipeline_destroy(ios_pipeline_t* pipeline) {
         if (stage->stdin_stream && !stage->stdin_is_external) fclose(stage->stdin_stream);
         if (stage->stdout_stream && !stage->stdout_is_external) fclose(stage->stdout_stream);
         ios_env_release(stage->environment);
+        ios_cancel_release(stage->cancel);
         if (stage->command) {
             free(stage->command);
         }

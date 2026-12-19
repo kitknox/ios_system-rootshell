@@ -239,7 +239,7 @@ static __thread int   clistlen;		/* the length of clist */
 static __thread struct line *sfile[2];	/* shortened by pruning common prefix/suffix */
 static __thread int (*chrtran)(int);	/* translation table for case-folding */
 static __thread struct context_vec *context_vec_start;
-static __thread struct context_vec *context_vec_end;
+static __thread size_t context_count, context_capacity;
 static __thread struct context_vec *context_vec_ptr;
 
 #define FUNCTION_CONTEXT_SIZE	55
@@ -297,13 +297,9 @@ diffreg(char *file1, char *file2, int flags, int capsicum)
     clistlen = 0;        /* the length of clist */
     sfile[0] = NULL;    /* shortened by pruning common prefix/suffix */
     sfile[1] = NULL;    /* shortened by pruning common prefix/suffix */
-    context_vec_start = NULL;
-    context_vec_end = NULL;
-    context_vec_ptr = NULL;
-    
-    // NH: This line crashes if diff is run inside Xcode (pointer overflow), but not otherwise.
-	context_vec_ptr = context_vec_start - 1;
-    
+	context_vec_start = context_vec_ptr = NULL;
+	context_count = context_capacity = 0;
+
 	if (flags & D_IGNORECASE)
 		chrtran = cup2low;
 	else
@@ -499,6 +495,10 @@ diffreg(char *file1, char *file2, int flags, int capsicum)
 	}
 
 closem:
+	free(J);
+	free(ixold);
+	free(ixnew);
+	free(context_vec_start);
 	if (anychange) {
 		status |= 1;
 		if (rval == D_SAME)
@@ -1071,7 +1071,6 @@ static void
 change(char *file1, FILE *f1, char *file2, FILE *f2, int a, int b, int c, int d,
     int *pflags)
 {
-	static __thread size_t max_context = 64;
 	long curpos;
 	int i, nc, f;
 	const char *walk;
@@ -1111,17 +1110,6 @@ proceed:
 		*pflags &= ~D_HEADER;
 	}
 	if (diff_format == D_CONTEXT || diff_format == D_UNIFIED) {
-		/*
-		 * Allocate change records as needed.
-		 */
-		if (context_vec_ptr == context_vec_end - 1) {
-			ptrdiff_t offset = context_vec_ptr - context_vec_start;
-			max_context <<= 1;
-			context_vec_start = xreallocarray(context_vec_start,
-			    max_context, sizeof(*context_vec_start));
-			context_vec_end = context_vec_start + max_context;
-			context_vec_ptr = context_vec_start + offset;
-		}
 		if (anychange == 0) {
 			/*
 			 * Print the context/unidiff header first time through.
@@ -1139,7 +1127,12 @@ proceed:
 			else
 				dump_unified_vec(f1, f2, *pflags);
 		}
-		context_vec_ptr++;
+		if (context_count == context_capacity) {
+			context_capacity = context_capacity ? context_capacity * 2 : 64;
+			context_vec_start = xreallocarray(context_vec_start,
+			    context_capacity, sizeof(*context_vec_start));
+		}
+		context_vec_ptr = &context_vec_start[context_count++];
 		context_vec_ptr->a = a;
 		context_vec_ptr->b = b;
 		context_vec_ptr->c = c;
@@ -1456,7 +1449,7 @@ dump_context_vec(FILE *f1, FILE *f2, int flags)
 	int a, b, c, d;
 	char ch, *f;
 
-	if (context_vec_start > context_vec_ptr)
+	if (context_count == 0)
 		return;
 
 	b = d = 0;		/* gcc */
@@ -1547,7 +1540,8 @@ dump_context_vec(FILE *f1, FILE *f2, int flags)
 		}
 		fetch(ixnew, d + 1, upd, f2, ' ', 0, flags);
 	}
-	context_vec_ptr = context_vec_start - 1;
+	context_count = 0;
+	context_vec_ptr = NULL;
 }
 
 /* dump accumulated "unified" diff changes */
@@ -1559,7 +1553,7 @@ dump_unified_vec(FILE *f1, FILE *f2, int flags)
 	int a, b, c, d;
 	char ch, *f;
 
-	if (context_vec_start > context_vec_ptr)
+	if (context_count == 0)
 		return;
 
 	b = d = 0;		/* gcc */
@@ -1620,7 +1614,8 @@ dump_unified_vec(FILE *f1, FILE *f2, int flags)
 	}
 	fetch(ixnew, d + 1, upd, f2, ' ', 0, flags);
 
-	context_vec_ptr = context_vec_start - 1;
+	context_count = 0;
+	context_vec_ptr = NULL;
 }
 
 static void

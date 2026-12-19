@@ -6,14 +6,16 @@
 
 #include "ios_async.h"
 #include "ios_system.h"
-#include "ios_pid_allocator.h"
+#include "ios_session_manager.h"
+#include "ios_shell_parser.h"
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
 #include <pthread.h>
 #include <signal.h>
 #include <errno.h>
-#include <sys/time.h>
+#include <time.h>
 #include <stdio.h>
 
 // Command handle structure
@@ -45,7 +47,10 @@ struct _ios_command_handle {
 
     // Timeout support
     int timeout_ms;
-    struct timeval start_time;
+    uint64_t deadline_ns;
+    sessionParameters *active_session;  // Borrowed while dispatch owns the session
+    ios_cancel_scope_t *cancel;
+    bool worker_done;
 
     // Reference counting for safe cleanup
     _Atomic(int) ref_count;
@@ -54,12 +59,66 @@ struct _ios_command_handle {
 // Forward declarations
 static void* command_thread_func(void* arg);
 static void invoke_callback_if_set(ios_command_t* cmd, int exit_code);
-static bool check_timeout(ios_command_t* cmd);
+static bool check_timeout(ios_command_t* cmd) {
+    return cmd->timeout_ms >= 0 && clock_gettime_nsec_np(CLOCK_MONOTONIC) >= cmd->deadline_ns;
+}
 
 // A command waiting for another session's cwd has no worker to signal yet.
 static __thread ios_command_t *pendingCommand;
 bool ios_async_should_stop(void) {
     return pendingCommand && (atomic_load(&pendingCommand->kill_requested) || check_timeout(pendingCommand));
+}
+
+// Called after clearing the previous command's cancellation flag. Serialize
+// registration with timeout/kill so a stop cannot be lost before worker startup.
+int ios_async_begin_dispatch(sessionParameters *session) {
+    ios_command_t *cmd = pendingCommand;
+    if (!cmd) return 0;
+    pthread_mutex_lock(&cmd->mutex);
+    int result = 0;
+    if (ios_async_should_stop()) {
+        result = 130;
+    } else {
+        cmd->active_session = session;
+        cmd->cancel = ios_current_cancel = ios_session_begin_async(session);
+        if (!cmd->cancel) result = 1;
+    }
+    pthread_mutex_unlock(&cmd->mutex);
+    return result;
+}
+
+// Called with cmd->mutex held. A command timeout never cancels a sibling
+// or relies on the next dispatch leaving the session wake byte untouched.
+static void request_stop(ios_command_t *cmd) {
+    atomic_store(&cmd->kill_requested, true);
+    if (cmd->cancel) ios_cancel_request(cmd->cancel);
+}
+
+static void expire_command(ios_command_t *cmd) {
+    ios_command_status_t status = atomic_load(&cmd->status);
+    if (status != IOS_CMD_PENDING && status != IOS_CMD_RUNNING) return;
+    request_stop(cmd);
+    atomic_store(&cmd->status, IOS_CMD_TIMEOUT);
+    pthread_cond_broadcast(&cmd->done);
+}
+
+// A timed wait can return before the worker stops using its FILEs. Duplicate
+// caller-supplied descriptors before starting, preserving merged stdout/stderr.
+static FILE *copy_stream(FILE *stream, const char *mode) {
+    if (!stream) return NULL;
+    int fd = dup(fileno(stream));
+    if (fd < 0) return NULL;
+    FILE *copy = fdopen(fd, mode);
+    if (!copy) close(fd);
+    else setvbuf(copy, NULL, _IONBF, 0);
+    return copy;
+}
+
+static void close_streams(ios_command_t *cmd) {
+    if (cmd->timeout_ms < 0) return;
+    if (cmd->input) fclose(cmd->input);
+    if (cmd->error && cmd->error != cmd->output) fclose(cmd->error);
+    if (cmd->output) fclose(cmd->output);
 }
 
 /**
@@ -84,13 +143,10 @@ ios_async_options_t ios_async_default_options(void) {
 static void* command_thread_func(void* arg) {
     ios_command_t* cmd = (ios_command_t*)arg;
 
-    // Increment ref count to prevent early free while thread is still running.
-    // The caller may call ios_command_release() after ios_command_wait() returns,
-    // but we're still executing (about to call invoke_callback_if_set).
-    atomic_fetch_add(&cmd->ref_count, 1);
-
-    // Update status to running
-    atomic_store(&cmd->status, IOS_CMD_RUNNING);
+    pthread_mutex_lock(&cmd->mutex);
+    if (atomic_load(&cmd->status) == IOS_CMD_PENDING)
+        atomic_store(&cmd->status, IOS_CMD_RUNNING);
+    pthread_mutex_unlock(&cmd->mutex);
 
     // Switch to the correct session context BEFORE setting up streams
     // This is critical for ios_kill_session() to find the right thread
@@ -110,8 +166,17 @@ static void* command_thread_func(void* arg) {
 
     // Execute the command
     pendingCommand = cmd;
-    int result = ios_system(cmd->command);
+    int result = ios_run_synchronously(cmd->command);
     pendingCommand = NULL;
+    pthread_mutex_lock(&cmd->mutex);
+    if (cmd->cancel) {
+        ios_session_end_async(cmd->active_session, cmd->cancel);
+        cmd->cancel = ios_current_cancel = NULL;
+    }
+    cmd->active_session = NULL;
+    pthread_mutex_unlock(&cmd->mutex);
+    thread_stdin = thread_stdout = thread_stderr = NULL;
+    close_streams(cmd);
 
     if (cmd->owns_session) {
         ios_closeSession(cmd->session);
@@ -121,19 +186,19 @@ static void* command_thread_func(void* arg) {
 
     pthread_mutex_lock(&cmd->mutex);
 
-    // Store exit code
-    atomic_store(&cmd->exit_code, result);
-
-    // Check if timed out
-    if (check_timeout(cmd)) {
-        atomic_store(&cmd->status, IOS_CMD_TIMEOUT);
+    // A late worker must never replace an already-observed timeout.
+    ios_command_status_t status;
+    if (atomic_load(&cmd->status) == IOS_CMD_TIMEOUT || check_timeout(cmd)) {
+        status = IOS_CMD_TIMEOUT;
+        result = -1;
     } else if (atomic_load(&cmd->kill_requested)) {
-        atomic_store(&cmd->status, IOS_CMD_KILLED);
-    } else if (result == 0) {
-        atomic_store(&cmd->status, IOS_CMD_COMPLETED);
+        status = IOS_CMD_KILLED;
     } else {
-        atomic_store(&cmd->status, IOS_CMD_FAILED);
+        status = result == 0 ? IOS_CMD_COMPLETED : IOS_CMD_FAILED;
     }
+    atomic_store(&cmd->exit_code, result);
+    atomic_store(&cmd->status, status);
+    cmd->worker_done = true;
 
     // Signal completion
     pthread_cond_broadcast(&cmd->done);
@@ -143,28 +208,9 @@ static void* command_thread_func(void* arg) {
     // Invoke callback if set
     invoke_callback_if_set(cmd, result);
 
-    // Release the reference we took at the start of this function.
-    // This ensures cmd stays valid until we're completely done.
     ios_command_release(cmd);
 
     return NULL;
-}
-
-/**
- * Check if command has timed out
- */
-static bool check_timeout(ios_command_t* cmd) {
-    if (cmd->timeout_ms < 0) {
-        return false;  // No timeout set
-    }
-
-    struct timeval now;
-    gettimeofday(&now, NULL);
-
-    long elapsed_ms = ((now.tv_sec - cmd->start_time.tv_sec) * 1000) +
-                      ((now.tv_usec - cmd->start_time.tv_usec) / 1000);
-
-    return elapsed_ms >= cmd->timeout_ms;
 }
 
 /**
@@ -175,10 +221,12 @@ static void invoke_callback_if_set(ios_command_t* cmd, int exit_code) {
 
     if (cmd->callback && !cmd->callback_invoked) {
         cmd->callback_invoked = true;
+        ios_command_callback_t callback = cmd->callback;
+        void *data = cmd->callback_data;
         pthread_mutex_unlock(&cmd->mutex);
 
         // Invoke callback without holding mutex (avoid deadlock)
-        cmd->callback(cmd, exit_code, cmd->callback_data);
+        callback(cmd, exit_code, data);
     } else {
         pthread_mutex_unlock(&cmd->mutex);
     }
@@ -237,6 +285,21 @@ ios_command_t* ios_system_async(const char* command, const ios_async_options_t* 
         cmd->timeout_ms = -1;
     }
 
+    if (cmd->timeout_ms >= 0) {
+        cmd->deadline_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC) +
+                           (uint64_t)cmd->timeout_ms * 1000000;
+        cmd->input = copy_stream(options->input, "r");
+        cmd->output = copy_stream(options->output, "w");
+        cmd->error = options->error == options->output ? cmd->output : copy_stream(options->error, "w");
+        if ((options->input && !cmd->input) || (options->output && !cmd->output) ||
+            (options->error && !cmd->error)) {
+            close_streams(cmd);
+            free(cmd->command);
+            free(cmd);
+            return NULL;
+        }
+    }
+
     // Initialize synchronization
     pthread_mutex_init(&cmd->mutex, NULL);
     pthread_cond_init(&cmd->done, NULL);
@@ -247,15 +310,15 @@ ios_command_t* ios_system_async(const char* command, const ios_async_options_t* 
     atomic_init(&cmd->status, IOS_CMD_PENDING);
     atomic_init(&cmd->exit_code, -1);
     atomic_init(&cmd->kill_requested, false);
-    atomic_init(&cmd->ref_count, 1);  // Initial reference
-
-    // Record start time for timeout checking
-    gettimeofday(&cmd->start_time, NULL);
+    // Reserve both references before publishing the handle. Even an immediate
+    // timeout followed by release must leave the detached worker's reference.
+    atomic_init(&cmd->ref_count, 2);
 
     // Create execution thread
     if (pthread_create(&cmd->thread_id, NULL, command_thread_func, cmd) != 0) {
         // Only log errors, not routine operations
         IOS_TRACE(@"[ios_async] Failed to create thread for command: %s", command);
+        close_streams(cmd);
         free(cmd->command);
         pthread_mutex_destroy(&cmd->mutex);
         pthread_cond_destroy(&cmd->done);
@@ -263,7 +326,6 @@ ios_command_t* ios_system_async(const char* command, const ios_async_options_t* 
         return NULL;
     }
 
-    // Detach thread (we'll join manually in wait/release)
     pthread_detach(cmd->thread_id);
 
     return cmd;
@@ -283,14 +345,19 @@ int ios_command_wait(ios_command_t* cmd) {
     while (atomic_load(&cmd->status) == IOS_CMD_PENDING ||
            atomic_load(&cmd->status) == IOS_CMD_RUNNING) {
 
-        // Check for timeout
-        if (cmd->timeout_ms >= 0 && check_timeout(cmd)) {
-            atomic_store(&cmd->status, IOS_CMD_TIMEOUT);
-            pthread_cond_broadcast(&cmd->done);
-            break;
+        if (cmd->timeout_ms < 0) {
+            pthread_cond_wait(&cmd->done, &cmd->mutex);
+            continue;
         }
 
-        pthread_cond_wait(&cmd->done, &cmd->mutex);
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        if (now >= cmd->deadline_ns) {
+            expire_command(cmd);
+            break;
+        }
+        uint64_t remaining = cmd->deadline_ns - now;
+        struct timespec interval = { remaining / 1000000000, remaining % 1000000000 };
+        pthread_cond_timedwait_relative_np(&cmd->done, &cmd->mutex, &interval);
     }
 
     int exit_code = atomic_load(&cmd->exit_code);
@@ -307,7 +374,7 @@ bool ios_command_try_wait(ios_command_t* cmd, int* exit_code) {
         return false;
     }
 
-    ios_command_status_t status = atomic_load(&cmd->status);
+    ios_command_status_t status = ios_command_get_status(cmd);
 
     if (status == IOS_CMD_PENDING || status == IOS_CMD_RUNNING) {
         return false;  // Still running
@@ -329,7 +396,14 @@ ios_command_status_t ios_command_get_status(ios_command_t* cmd) {
         return IOS_CMD_FAILED;
     }
 
-    return atomic_load(&cmd->status);
+    ios_command_status_t status = atomic_load(&cmd->status);
+    if ((status == IOS_CMD_PENDING || status == IOS_CMD_RUNNING) && check_timeout(cmd)) {
+        pthread_mutex_lock(&cmd->mutex);
+        expire_command(cmd);
+        status = atomic_load(&cmd->status);
+        pthread_mutex_unlock(&cmd->mutex);
+    }
+    return status;
 }
 
 /**
@@ -340,7 +414,7 @@ int ios_command_get_exit_code(ios_command_t* cmd) {
         return -1;
     }
 
-    ios_command_status_t status = atomic_load(&cmd->status);
+    ios_command_status_t status = ios_command_get_status(cmd);
 
     if (status == IOS_CMD_PENDING || status == IOS_CMD_RUNNING) {
         return -1;  // Not finished yet
@@ -375,18 +449,14 @@ int ios_command_kill(ios_command_t* cmd) {
 
     ios_command_status_t status = atomic_load(&cmd->status);
 
-    if (status != IOS_CMD_RUNNING) {
+    if (status != IOS_CMD_RUNNING && status != IOS_CMD_PENDING) {
         pthread_mutex_unlock(&cmd->mutex);
         return 0;  // Already finished
     }
 
-    atomic_store(&cmd->kill_requested, true);
-
-    int result = ios_kill_session(cmd->session);
-
+    request_stop(cmd);
     pthread_mutex_unlock(&cmd->mutex);
-
-    return result;
+    return 0;
 }
 
 /**
@@ -401,12 +471,6 @@ void ios_command_release(ios_command_t* cmd) {
     int prev_count = atomic_fetch_sub(&cmd->ref_count, 1);
     if (prev_count > 1) {
         return;  // Still has references
-    }
-
-    // Wait for command to complete if still running
-    ios_command_status_t status = atomic_load(&cmd->status);
-    if (status == IOS_CMD_PENDING || status == IOS_CMD_RUNNING) {
-        ios_command_wait(cmd);
     }
 
     // Free resources
@@ -430,8 +494,7 @@ int ios_command_set_callback(ios_command_t* cmd, ios_command_callback_t callback
     cmd->callback_data = user_data;
 
     // If command already finished and callback not yet invoked, invoke it now
-    ios_command_status_t status = atomic_load(&cmd->status);
-    bool already_done = (status != IOS_CMD_PENDING && status != IOS_CMD_RUNNING);
+    bool already_done = cmd->worker_done;
     bool not_invoked = !cmd->callback_invoked;
 
     pthread_mutex_unlock(&cmd->mutex);
@@ -466,20 +529,5 @@ int ios_system_timeout(const char* command, const ios_async_options_t* options, 
     ios_async_options_t opts = options ? *options : ios_async_default_options();
     opts.timeout_ms = timeout_ms;
 
-    ios_command_t* cmd = ios_system_async(command, &opts);
-    if (!cmd) {
-        return -1;
-    }
-
-    int result = ios_command_wait(cmd);
-
-    // Check if timed out
-    if (ios_command_get_status(cmd) == IOS_CMD_TIMEOUT) {
-        ios_command_kill(cmd);
-        result = -1;
-    }
-
-    ios_command_release(cmd);
-
-    return result;
+    return ios_system_sync(command, &opts);
 }

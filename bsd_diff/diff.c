@@ -355,6 +355,7 @@ diff_main(int argc, char **argv)
 		print_status(diffreg(argv[0], argv[1], dflags, 1), argv[0],
 		    argv[1], "");
 	}
+	free(diffargs);
 	exit(status);
 }
 
@@ -364,11 +365,10 @@ set_argstr(char **av, char **ave)
 	size_t argsize;
 	char **ap;
 
-	// pointer arithmetics. Unlikely to work in an interpreter... 
-	argsize = 4 + *ave - *av + 1;
-	argsize = 10;
+	argsize = sizeof("diff");
+	for (ap = av + 1; ap < ave; ap++)
+		argsize += strlen(*ap) + 1;
 	diffargs = xmalloc(argsize);
-	diffargs = malloc(10);
 	strlcpy(diffargs, "diff", argsize);
 	for (ap = av + 1; ap < ave; ap++) {
 		if (strcmp(*ap, "--") != 0) {

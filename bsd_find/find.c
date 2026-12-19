@@ -252,12 +252,9 @@ find_execute(PLAN *plan, char *paths[])
         //
 	}
 	e = errno;
-	finish_execplus();
-	if (tree != NULL) {
-		fts_close(tree);
-		tree = NULL;
-	}
-	if (e == EINTR && ios_sessionCancelRequested())
+	if (!ios_sessionCancelRequested())
+		finish_execplus();
+	if (ios_sessionCancelRequested())
 		return (130);
 	if (e && (!ignore_readdir_race || e != ENOENT))
 		errc(1, e, "fts_read");

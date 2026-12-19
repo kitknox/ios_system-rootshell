@@ -48,6 +48,8 @@ typedef struct {
  * Execute command asynchronously
  *
  * Launches the command in a background thread and returns immediately.
+ * With a finite timeout, supply descriptor-backed streams with no buffered
+ * data pending. The worker uses independent FILEs sharing the file offsets.
  * The returned handle can be used to query status, wait for completion,
  * or kill the command.
  *
@@ -75,7 +77,10 @@ ios_command_t* ios_system_async(const char* command, const ios_async_options_t* 
 /**
  * Wait for command to complete
  *
- * Blocks until the command finishes executing and returns its exit code.
+ * Waits until completion or the timeout measured from launch. A timeout
+ * requests cooperative cancellation and returns -1 with IOS_CMD_TIMEOUT.
+ * The worker can still be unwinding. Its completion callback runs after it
+ * stops, so keep callback data alive until then.
  * Safe to call multiple times on the same command.
  *
  * @param cmd Command handle
@@ -86,7 +91,9 @@ int ios_command_wait(ios_command_t* cmd);
 /**
  * Try to wait for command (non-blocking)
  *
- * Checks if command has completed without blocking.
+ * Checks for completion or timeout without waiting for the worker.
+ * Polling after the deadline requests cancellation and reports -1, just
+ * like ios_command_wait. The completion callback still waits for exit.
  *
  * @param cmd Command handle
  * @param exit_code Output: exit code if command is done (or NULL)
@@ -149,7 +156,7 @@ int ios_command_kill(ios_command_t* cmd);
  * Release command handle
  *
  * Frees resources associated with the command handle.
- * If command is still running, waits for it to complete first.
+ * A running worker keeps its own reference until it exits.
  * Always call this when done with a command handle.
  *
  * @param cmd Command handle to release
@@ -190,7 +197,7 @@ int ios_system_sync(const char* command, const ios_async_options_t* options);
  * Execute command with timeout
  *
  * Executes command and waits up to timeout_ms milliseconds.
- * Returns IOS_CMD_TIMEOUT if command doesn't finish in time.
+ * Requests cooperative cancellation if the deadline expires.
  *
  * @param command Command string
  * @param options Execution options (or NULL)

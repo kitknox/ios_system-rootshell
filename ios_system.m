@@ -468,6 +468,7 @@ typedef struct _functionParameters {
     bool allowExport;
     bool waitForWorker;
     sessionParameters* session;
+    ios_cancel_scope_t *cancel;
     pid_t pid;                                    // Thread-local pid for this command
 } functionParameters;
 
@@ -484,6 +485,7 @@ static int savedCwd = -1;
 static NSString *savedCwdPath;
 
 extern bool ios_async_should_stop(void);
+extern int ios_async_begin_dispatch(sessionParameters *session);
 
 static int acquireCwd(void) {
     pthread_mutex_lock(&cwdMutex);
@@ -724,6 +726,8 @@ static void cleanup_function(void* parameters) {
 
     // Cleanup per-thread environment and locale.
     ios_env_cleanup_thread();
+    ios_cancel_release(ios_current_cancel);
+    ios_current_cancel = NULL;
     cleanupCommandLocale();
 
     cleanup_counter--;
@@ -758,6 +762,7 @@ static void* run_function(void* parameters) {
     thread_stderr = p->stderr;
     thread_context = p->context;
     currentSession = p->session;
+    ios_current_cancel = p->cancel;
     if ((strcmp(p->argv[0], "less") == 0) || (strcmp(p->argv[0], "more") == 0)) {
         if (currentSession != nil) currentSession->activePager = TRUE;
     }
@@ -2371,7 +2376,8 @@ const void* ios_getContext(void) {
 
 bool ios_sessionCancelRequested(void) {
     if (currentSession == NULL) return false;
-    return atomic_load(&currentSession->cancel_requested);
+    ios_cancel_scope_t *scope = ios_current_cancel ?: &currentSession->cancel;
+    return atomic_load(&scope->requested);
 }
 
 void ios_sessionClearCancel(void) {
@@ -2542,6 +2548,7 @@ static void discardCommand(functionParameters *p) {
     replaceStream(p, &p->stdout, NULL);
     replaceStream(p, &p->stderr, NULL);
     ios_env_release(p->environment);
+    ios_cancel_release(p->cancel);
     for (int i = 0; i < p->argc; ++i) free(p->argv[i]);
     free(p->argv);
     free(p);
@@ -2583,9 +2590,19 @@ static int ios_run_command(const char *inputCmd, char *const literalArgv[]) {
 }
 
 static int ios_dispatch_command(const char *inputCmd, char *const literalArgv[], bool *locked) {
-    // Clear cancel flag from any previous command
-    if (currentSession != NULL) {
+    // Nested commands belong to the same cancellation scope as their caller.
+    if (is_command_thread || ios_current_cancel) {
+        if (ios_sessionCancelRequested()) {
+            ios_storeThreadId(0);
+            return 130;
+        }
+    } else {
         ios_session_clear_cancel(currentSession);
+        int status = ios_async_begin_dispatch(currentSession);
+        if (status) {
+            ios_storeThreadId(0);
+            return status;
+        }
     }
 
     IOS_TRACE(@"command = %s pid= %d\n", inputCmd, ios_currentPid());
@@ -3458,6 +3475,7 @@ configureStreams:
             bool waitForWorker = joinMainThread || synchronousDispatch;
             params->waitForWorker = waitForWorker;
             params->pid = ios_currentPid();
+            params->cancel = ios_cancel_capture();
             params->environment = ios_env_local();
             params->allowExport = !params->environment;
             if (!params->environment) params->environment = ios_env_snapshot();

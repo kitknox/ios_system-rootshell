@@ -76,7 +76,46 @@ static char *nextarg(OPTION *, char ***);
 
 extern char **environ;
 
-static __thread PLAN *lastexecplus = NULL;
+/* The parser can unlink nodes (parentheses, repeated negations) and
+ * exit partway through a plan. Keep ownership separate from traversal. */
+static __thread PLAN *allocated_plans;
+
+static void
+discard_batch(PLAN *plan)
+{
+	while (plan->e_ppos > plan->e_pbnum)
+		free(plan->e_argv[--plan->e_ppos]);
+	plan->e_psize = plan->e_pbsize;
+}
+
+void
+find_cleanup(void *unused)
+{
+	if (tree != NULL) {
+		fts_close(tree);
+		tree = NULL;
+	}
+	while (allocated_plans != NULL) {
+		PLAN *p = allocated_plans;
+		allocated_plans = p->allocated_next;
+		if (p->execute == f_exec) {
+			if (p->flags & F_EXECPLUS) {
+				discard_batch(p);
+			} else if (p->e_argv && p->e_len) {
+				for (int i = 0; p->e_argv[i]; ++i)
+					if (p->e_len[i])
+						free(p->e_argv[i]);
+			}
+			free(p->e_argv);
+			free(p->e_orig);
+			free(p->e_len);
+		} else if (p->execute == f_regex && p->re_data) {
+			regfree(p->re_data);
+			free(p->re_data);
+		}
+		free(p);
+	}
+}
 
 #define	COMPARE(a, b) do {						\
 	switch (plan->flags & F_ELG_MASK) {				\
@@ -96,11 +135,12 @@ palloc(OPTION *option)
 {
 	PLAN *new;
 
-	if ((new = malloc(sizeof(PLAN))) == NULL)
+	if ((new = calloc(1, sizeof(PLAN))) == NULL)
 		err(1, NULL);
 	new->execute = option->execute;
 	new->flags = option->flags;
-	new->next = NULL;
+	new->allocated_next = allocated_plans;
+	allocated_plans = new;
 	return new;
 }
 
@@ -615,10 +655,6 @@ c_empty(OPTION *option, char ***argvp __unused)
  *	The primary -ok differs from -exec in that it requests affirmation
  *	of the user before executing the utility.
  */
-// iOS addition: to reset the directory before execution of each command.
-// Not sure this is necessary anymore.
-extern int ios_fchdir_nolock(const int fd);
-
 int
 f_exec(PLAN *plan, FTSENT *entry)
 {
@@ -644,8 +680,7 @@ f_exec(PLAN *plan, FTSENT *entry)
 	if (plan->flags & F_EXECPLUS) {
 		if ((plan->e_argv[plan->e_ppos] = strdup(file)) == NULL)
 			err(1, NULL);
-		plan->e_len[plan->e_ppos] = strlen(file);
-		plan->e_psize += plan->e_len[plan->e_ppos];
+		plan->e_psize += strlen(file) + 1;
 		if (++plan->e_ppos < plan->e_pnummax &&
 		    plan->e_psize < plan->e_psizemax)
 			return (1);
@@ -658,8 +693,14 @@ f_exec(PLAN *plan, FTSENT *entry)
 				    plan->e_len[cnt]);
 	}
 
-doexec:	if ((plan->flags & F_NEEDOK) && !queryuser(plan->e_argv))
+doexec:
+	if (ios_sessionCancelRequested())
 		return 0;
+	if ((plan->flags & F_NEEDOK) && !queryuser(plan->e_argv)) {
+		if (plan->flags & F_EXECPLUS)
+			discard_batch(plan);
+		return 0;
+	}
 
 	/* make sure find output is interspersed correctly with subprocesses */
 	fflush(stdout);
@@ -669,26 +710,12 @@ doexec:	if ((plan->flags & F_NEEDOK) && !queryuser(plan->e_argv))
 	case -1:
 		err(1, "fork");
 		/* NOTREACHED */
-    default: { // We need to go through both branches:
-	// case 0: {
-		/* change dir back from where we started */
-        if (!(plan->flags & F_EXECDIR) &&
-		    !(ftsoptions & FTS_NOCHDIR) && ios_fchdir_nolock(dotfd)) {
-			warn("chdir");
-			_exit(1);
-		}
+	default:
 		execvp(plan->e_argv[0], plan->e_argv);
-		/* warn("%s", plan->e_argv[0]);
-		_exit(1); */
-			}
 	}
-    pid = waitpid(pid, &status, 0);
-	if (plan->flags & F_EXECPLUS) {
-		while (--plan->e_ppos >= plan->e_pbnum)
-			free(plan->e_argv[plan->e_ppos]);
-		plan->e_ppos = plan->e_pbnum;
-		plan->e_psize = plan->e_pbsize;
-	}
+	pid = waitpid(pid, &status, 0);
+	if (plan->flags & F_EXECPLUS)
+		discard_batch(plan);
 	if (pid != -1 && WIFEXITED(status) && !WEXITSTATUS(status))
 		return (1);
 	if (plan->flags & F_EXECPLUS) {
@@ -710,7 +737,7 @@ c_exec(OPTION *option, char ***argvp)
 {
 	PLAN *new;			/* node returned */
 	long argmax;
-	int cnt, i;
+	int cnt;
 	char **argv, **ap, **ep, *p;
 
 	/* This would defeat -execdir's intended security. */
@@ -769,23 +796,29 @@ c_exec(OPTION *option, char ***argvp)
 			errx(1, "no space for arguments");
 		new->e_psizemax = argmax;
 		new->e_pbsize = 0;
-		cnt += new->e_pnummax + 1;
-		new->e_next = lastexecplus;
-		lastexecplus = new;
+		/* Only the pointer vector grows with the batch. The prefix is
+		 * borrowed from argv, and each appended path is owned. */
+		new->e_argv = calloc(cnt + new->e_pnummax, sizeof(char *));
+		if (!new->e_argv)
+			err(1, NULL);
+		for (int i = 0; i < new->e_pbnum; ++i) {
+			new->e_argv[i] = argv[i];
+			new->e_pbsize += strlen(argv[i]) + 1;
+		}
+		new->e_psize = new->e_pbsize;
+		*argvp = ap + 1;
+		return new;
 	}
-	if ((new->e_argv = malloc(cnt * sizeof(char *))) == NULL)
-		err(1, NULL);
-	if ((new->e_orig = malloc(cnt * sizeof(char *))) == NULL)
-		err(1, NULL);
-	if ((new->e_len = malloc(cnt * sizeof(int))) == NULL)
+	new->e_argv = calloc(cnt, sizeof(char *));
+	new->e_orig = calloc(cnt, sizeof(char *));
+	new->e_len = calloc(cnt, sizeof(int));
+	if (!new->e_argv || !new->e_orig || !new->e_len)
 		err(1, NULL);
 
 	for (argv = *argvp, cnt = 0; argv < ap; ++argv, ++cnt) {
 		new->e_orig[cnt] = *argv;
-		if (new->flags & F_EXECPLUS)
-			new->e_pbsize += strlen(*argv) + 1;
 		for (p = *argv; *p; ++p)
-			if (!(new->flags & F_EXECPLUS) && p[0] == '{' &&
+			if (p[0] == '{' &&
 			    p[1] == '}') {
 				if ((new->e_argv[cnt] =
 				    malloc(MAXPATHLEN)) == NULL)
@@ -798,20 +831,7 @@ c_exec(OPTION *option, char ***argvp)
 			new->e_len[cnt] = 0;
 		}
 	}
-	if (new->flags & F_EXECPLUS) {
-		new->e_psize = new->e_pbsize;
-		cnt--;
-		for (i = 0; i < new->e_pnummax; i++) {
-			new->e_argv[cnt] = NULL;
-			new->e_len[cnt] = 0;
-			cnt++;
-		}
-		argv = ap;
-		goto done;
-	}
-	new->e_argv[cnt] = new->e_orig[cnt] = NULL;
-
-done:	*argvp = argv + 1;
+	*argvp = argv + 1;
 	return new;
 }
 
@@ -821,11 +841,9 @@ finish_execplus(void)
 {
 	PLAN *p;
 
-	p = lastexecplus;
-	while (p != NULL) {
-		(p->execute)(p, NULL);
-		p = p->e_next;
-	}
+	for (p = allocated_plans; p && !ios_sessionCancelRequested(); p = p->allocated_next)
+		if (p->execute == f_exec && (p->flags & F_EXECPLUS))
+			f_exec(p, NULL);
 }
 
 #if HAVE_STRUCT_STAT_ST_FLAGS
@@ -1474,20 +1492,20 @@ c_regex(OPTION *option, char ***argvp)
 	int errcode;
 	char errbuf[LINE_MAX];
 
+	pattern = nextarg(option, argvp);
+	new = palloc(option);
 	if ((pre = malloc(sizeof(regex_t))) == NULL)
 		err(1, NULL);
-
-	pattern = nextarg(option, argvp);
 
 	if ((errcode = regcomp(pre, pattern,
 	    regexp_flags | (option->flags & F_IGNCASE ? REG_ICASE : 0))) != 0) {
 		regerror(errcode, pre, errbuf, sizeof errbuf);
+		free(pre);
 		errx(1, "%s: %s: %s",
 		     option->flags & F_IGNCASE ? "-iregex" : "-regex",
 		     pattern, errbuf);
 	}
 
-	new = palloc(option);
 	new->re_data = pre;
 
 	return new;
@@ -1827,7 +1845,7 @@ int
 f_quit(PLAN *plan __unused, FTSENT *entry __unused)
 {
 	finish_execplus();
-	exit(exitstatus);
+	exit(ios_sessionCancelRequested() ? 130 : exitstatus);
 }
 
 /* c_quit == c_simple */

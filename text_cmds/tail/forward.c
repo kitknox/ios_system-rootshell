@@ -405,9 +405,10 @@ show(file_info_t *file)
 	    return (1);
     }
     if (ferror(file->fp)) {
-	    file->fp = NULL;
 	    tail_fname = file->file_name;
 	    ierr();
+	    fclose(file->fp);
+	    file->fp = NULL;
 	    tail_fname = NULL;
     } else
 	    clearerr(file->fp);
@@ -500,6 +501,15 @@ wait_for_follow_event(int *n)
 	return (0);
 }
 
+static void
+close_events(void *unused)
+{
+	free(ev);
+	ev = NULL;
+	close(kq);
+	kq = -1;
+}
+
 /*
  * follow -- display the file, from an offset, forward.
  *
@@ -537,6 +547,7 @@ follow(file_info_t *files, enum STYLE style, off_t off)
 	kq = kqueue();
 	if (kq < 0)
 		err(1, "kqueue");
+	pthread_cleanup_push(close_events, NULL);
 	ev = malloc(n * sizeof(struct kevent));
 	if (! ev)
 	    err(1, "Couldn't allocate memory for kevents.");
@@ -555,6 +566,8 @@ follow(file_info_t *files, enum STYLE style, off_t off)
 				     sb2.st_nlink == 0)) {
 					if (show(file))
 						goto done;
+					if (!file->fp)
+						continue;
 					file->fp = freopen(file->file_name, "r", file->fp);
 					if (file->fp == NULL) {
 						ierr();
@@ -584,10 +597,5 @@ follow(file_info_t *files, enum STYLE style, off_t off)
 	}
 
 done:
-	free(ev);
-	ev = NULL;
-	if (kq >= 0) {
-		close(kq);
-		kq = -1;
-	}
+	pthread_cleanup_pop(1);
 }

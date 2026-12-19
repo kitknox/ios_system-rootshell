@@ -65,7 +65,24 @@ static const char sccsid[] = "@(#)tail.c	8.1 (Berkeley) 6/6/93";
 __thread int Fflag, fflag, tail_qflag, rflag, rval, no_files;
 __thread const char *tail_fname;
 
-__thread file_info_t *files;
+static void
+close_file(void *arg)
+{
+	FILE *fp = arg;
+	if (fp && fp != thread_stdin)
+		fclose(fp);
+}
+
+static void
+close_follow_files(void *arg)
+{
+	file_info_t *files = arg;
+	for (int i = 0; i < no_files; ++i) {
+		close_file(files[i].fp);
+		free(files[i].file_name);
+	}
+	free(files);
+}
 
 static void obsolete(char **);
 static void usage(void);
@@ -75,10 +92,10 @@ tail_main(int argc, char *argv[])
 {
 	struct stat sb;
 	FILE *fp;
-	off_t off;
+	off_t off = 0;
 	enum STYLE style;
-	int i, ch, first;
-	file_info_t *file;
+	int ch, first;
+	file_info_t *file, *files;
 	char *p;
 
     Fflag = 0;
@@ -199,11 +216,13 @@ tail_main(int argc, char *argv[])
 	}
 
 	if (fflag) {
-		files = (struct file_info *) malloc(no_files * sizeof(struct file_info));
+		files = calloc(no_files, sizeof(*files));
 		if (! files)
 			err(1, "Couldn't malloc space for file descriptors.");
 
-		for (file = files; (tail_fname = argc ? *argv++ : "stdin"); file++) {
+		pthread_cleanup_push(close_follow_files, files);
+		for (file = files; file < files + no_files; file++) {
+			tail_fname = argc ? *argv++ : "stdin";
 			file->file_name = malloc(strlen(tail_fname)+1);
 			if (! file->file_name)
 				errx(1, "Couldn't malloc space for file name.");
@@ -211,23 +230,20 @@ tail_main(int argc, char *argv[])
 			file->fp = argc ? fopen(file->file_name, "r") : thread_stdin;
 			if (file->fp == NULL ||
 			    fstat(fileno(file->fp), &file->st)) {
-				file->fp = NULL;
 				ierr();
+				close_file(file->fp);
+				file->fp = NULL;
 				continue;
 			}
-			if (!argc)
-				break;
 		}
 		follow(files, style, off);
-		for (i = 0, file = files; i < no_files; i++, file++) {
-		    free(file->file_name);
-		}
-		free(files);
+		pthread_cleanup_pop(1);
 	} else if (*argv) {
 		for (first = 1; (tail_fname = *argv++);) {
 			if ((fp = fopen(tail_fname, "r")) == NULL ||
 			    fstat(fileno(fp), &sb)) {
 				ierr();
+				close_file(fp);
 				continue;
 			}
 			if (argc > 1 && !tail_qflag) {
@@ -239,14 +255,18 @@ tail_main(int argc, char *argv[])
 
 #ifdef __APPLE__
 			/* 3849683: don't read a directory */
-			if (S_IFDIR == (sb.st_mode & S_IFMT))
+			if (S_ISDIR(sb.st_mode)) {
+				fclose(fp);
 				continue;
+			}
 #endif
 
+			pthread_cleanup_push(close_file, fp);
 			if (rflag)
 				reverse(fp, style, off, &sb);
 			else
 				forward(fp, style, off, &sb);
+			pthread_cleanup_pop(1);
 		}
 	} else {
 		tail_fname = "stdin";
@@ -336,8 +356,11 @@ obsolete(char *argv[])
 		case 'b':
 		case 'c':
 		case 'n':
-			if (!ap[1])
+			if (!ap[1]) {
+				if (argv[1] == NULL)
+					return; /* getopt diagnoses a missing operand. */
 				++argv;
+			}
 			/* FALLTHROUGH */
 		/* Options w/o arguments, continue with the next option. */
 		case 'F':

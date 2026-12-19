@@ -237,9 +237,14 @@ chown_main(int argc, char **argv)
 				fprintf(thread_stdout, "%s\n", p->fts_path);
 		}
 	}
-    if (errno) {
-		err(1, "fts_read");
-    }
+	if (errno) {
+		warn("fts_read");
+		rval = 1;
+	}
+	if (fts_close(ftsp) != 0) {
+		warn("fts_close");
+		rval = 1;
+	}
 	exit(rval);
 }
 

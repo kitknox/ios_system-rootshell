@@ -187,7 +187,6 @@ static session_entry_t* session_table_insert_locked(const void* session_id, size
     pthread_rwlock_init(&new_session->rwlock, NULL);
     atomic_init(&new_session->ref_count, 0);
     atomic_init(&new_session->is_destroying, false);
-    atomic_init(&new_session->cancel_requested, false);
 
     // Setup entry
     new_entry->session_id = session_id;
@@ -430,6 +429,62 @@ void ios_session_get_stats(int* total_sessions, int* total_refs) {
     }
 }
 
+__thread ios_cancel_scope_t *ios_current_cancel;
+static pthread_mutex_t cancel_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static bool init_cancel(ios_cancel_scope_t *scope) {
+    atomic_init(&scope->requested, false);
+    atomic_init(&scope->refs, 1);
+    scope->next = NULL;
+    scope->read_fd = scope->write_fd = -1;
+    int fds[2];
+    if (pipe(fds) != 0) return false;
+    if (fcntl(fds[0], F_SETFL, O_NONBLOCK) < 0 ||
+        fcntl(fds[1], F_SETFL, O_NONBLOCK) < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return false;
+    }
+    scope->read_fd = fds[0];
+    scope->write_fd = fds[1];
+    return true;
+}
+
+ios_cancel_scope_t *ios_cancel_capture(void) {
+    if (ios_current_cancel) atomic_fetch_add(&ios_current_cancel->refs, 1);
+    return ios_current_cancel;
+}
+
+void ios_cancel_release(ios_cancel_scope_t *scope) {
+    if (!scope || atomic_fetch_sub(&scope->refs, 1) != 1) return;
+    close(scope->read_fd);
+    close(scope->write_fd);
+    free(scope);
+}
+
+ios_cancel_scope_t *ios_session_begin_async(sessionParameters *session) {
+    ios_cancel_scope_t *scope = malloc(sizeof(*scope));
+    if (!scope || !init_cancel(scope)) {
+        free(scope);
+        return NULL;
+    }
+    pthread_mutex_lock(&cancel_lock);
+    scope->next = session->cancel.next;
+    session->cancel.next = scope;
+    if (atomic_load(&session->cancel.requested)) ios_cancel_request(scope);
+    pthread_mutex_unlock(&cancel_lock);
+    return scope;
+}
+
+void ios_session_end_async(sessionParameters *session, ios_cancel_scope_t *scope) {
+    pthread_mutex_lock(&cancel_lock);
+    ios_cancel_scope_t **link = &session->cancel.next;
+    while (*link != scope) link = &(*link)->next;
+    *link = scope->next;
+    pthread_mutex_unlock(&cancel_lock);
+    ios_cancel_release(scope);
+}
+
 /**
  * Initialize session parameters with default values
  */
@@ -464,23 +519,7 @@ void ios_session_init_params(sessionParameters* sp) {
     strcpy(sp->columns, "80");
     strcpy(sp->lines, "80");  // Match original (was "80" not "25")
     sp->activePager = false;
-    sp->cancel_pipe_read_fd = -1;
-    sp->cancel_pipe_write_fd = -1;
-
-    int cancel_pipe[2];
-    if (pipe(cancel_pipe) == 0) {
-        sp->cancel_pipe_read_fd = cancel_pipe[0];
-        sp->cancel_pipe_write_fd = cancel_pipe[1];
-
-        int flags = fcntl(sp->cancel_pipe_read_fd, F_GETFL, 0);
-        if (flags >= 0) {
-            fcntl(sp->cancel_pipe_read_fd, F_SETFL, flags | O_NONBLOCK);
-        }
-        flags = fcntl(sp->cancel_pipe_write_fd, F_GETFL, 0);
-        if (flags >= 0) {
-            fcntl(sp->cancel_pipe_write_fd, F_SETFL, flags | O_NONBLOCK);
-        }
-    }
+    init_cancel(&sp->cancel);
 
     // Capture the host directory before the first command starts. A session
     // created later must never inherit another command's temporary cwd.
@@ -519,60 +558,42 @@ void ios_session_cleanup_params(sessionParameters* sp) {
     // ios_setStreams and ios_settty borrow caller-owned streams. The
     // caller may have already closed them or supplied one FILE twice.
 
-    if (sp->cancel_pipe_read_fd >= 0) {
-        close(sp->cancel_pipe_read_fd);
-        sp->cancel_pipe_read_fd = -1;
-    }
-    if (sp->cancel_pipe_write_fd >= 0) {
-        close(sp->cancel_pipe_write_fd);
-        sp->cancel_pipe_write_fd = -1;
-    }
+    if (sp->cancel.read_fd >= 0) close(sp->cancel.read_fd);
+    if (sp->cancel.write_fd >= 0) close(sp->cancel.write_fd);
+}
+
+void ios_cancel_request(ios_cancel_scope_t *scope) {
+    if (atomic_exchange(&scope->requested, true) || scope->write_fd < 0) return;
+    ssize_t written;
+    do {
+        written = write(scope->write_fd, "!", 1);
+    } while (written < 0 && errno == EINTR);
 }
 
 int ios_session_request_cancel(sessionParameters* session) {
-    if (session == NULL) {
-        return -1;
-    }
-
-    bool already_cancelled = atomic_exchange(&session->cancel_requested, true);
-    if (!already_cancelled && session->cancel_pipe_write_fd >= 0) {
-        char wake_byte = '!';
-        ssize_t written;
-        do {
-            written = write(session->cancel_pipe_write_fd, &wake_byte, 1);
-        } while (written < 0 && errno == EINTR);
-    }
-
+    if (!session) return -1;
+    // Explicit session cancellation reaches every active command. A handle
+    // timeout only signals that handle's own scope.
+    pthread_mutex_lock(&cancel_lock);
+    for (ios_cancel_scope_t *s = &session->cancel; s; s = s->next)
+        ios_cancel_request(s);
+    pthread_mutex_unlock(&cancel_lock);
     return 0;
 }
 
 void ios_session_clear_cancel(sessionParameters* session) {
-    if (session == NULL) {
-        return;
+    if (!session) return;
+    pthread_mutex_lock(&cancel_lock);
+    if (atomic_exchange(&session->cancel.requested, false) && session->cancel.read_fd >= 0) {
+        char buffer[32];
+        while (read(session->cancel.read_fd, buffer, sizeof(buffer)) < 0 && errno == EINTR) {}
     }
-
-    atomic_store(&session->cancel_requested, false);
-
-    if (session->cancel_pipe_read_fd < 0) {
-        return;
-    }
-
-    char buffer[32];
-    while (true) {
-        ssize_t count = read(session->cancel_pipe_read_fd, buffer, sizeof(buffer));
-        if (count > 0) {
-            continue;
-        }
-        if (count < 0 && errno == EINTR) {
-            continue;
-        }
-        break;
-    }
+    pthread_mutex_unlock(&cancel_lock);
 }
 
 int ios_session_cancel_fd(sessionParameters* session) {
     if (session == NULL) {
         return -1;
     }
-    return session->cancel_pipe_read_fd;
+    return ios_current_cancel ? ios_current_cancel->read_fd : session->cancel.read_fd;
 }
