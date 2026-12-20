@@ -1777,8 +1777,12 @@ Cell *bltin(Node **a, int n)	/* builtin functions. a[0] is type, a[1] is arg lis
 		fflush(thread_stdout);		/* in case something is buffered already */
             // iOS
             int pid = ios_fork();
-            ios_system(getsval(x));
-            waitpid(pid, &status, 0);
+            if (pid < 0) {
+                status = -1;
+            } else {
+                ios_system(getsval(x));
+                waitpid(pid, &status, 0);
+            }
 		// status = system(getsval(x));
 		u = status;
 		if (status != -1) {

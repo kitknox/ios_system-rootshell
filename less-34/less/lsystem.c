@@ -151,8 +151,12 @@ lsystem(cmd, donemsg)
 			p = save(cmd);
 	}
 	pid_t pid = ios_fork();
-	ios_system(p);
-	ios_waitpid(pid);
+	if (pid >= 0) {
+		ios_system(p);
+		ios_waitpid(pid);
+	} else {
+		error("Cannot reserve pid for shell command", NULL_PARG);
+	}
 	free(p);
 #else
 #if MSDOS_COMPILER==DJGPPC

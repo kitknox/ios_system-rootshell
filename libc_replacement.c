@@ -256,6 +256,16 @@ static size_t ios_stream_buffered_input(FILE *stream) {
     return (stream != NULL && stream->_r > 0) ? (size_t)stream->_r : 0;
 }
 
+// funopen streams have no pollable descriptor. Let their callbacks wait.
+static int wait_for_stream_input(FILE *stream) {
+    if (ios_sessionCancelRequested()) {
+        errno = EINTR;
+        return -1;
+    }
+    int fd = fileno(stream);
+    return fd < 0 ? 0 : ios_wait_for_fd_or_cancel(fd, POLLIN, -1);
+}
+
 static bool ios_fgets_satisfied_by_buffer(FILE *stream, int size) {
     size_t buffered = ios_stream_buffered_input(stream);
     if (size <= 1) {
@@ -297,7 +307,7 @@ int printf (const char *format, ...) {
         va_end(arg);
         return -1;
     }
-    done = vfprintf (thread_stdout, format, arg);
+    done = vfprintf (thread_stdout ?: stdout, format, arg);
     va_end (arg);
     
     return done;
@@ -337,7 +347,7 @@ int scanf (const char *format, ...) {
 
     fflush(thread_stdout);
     fflush(thread_stderr);
-    if (thread_stdin != NULL && ios_wait_for_fd_or_cancel(fileno(thread_stdin), POLLIN, -1) < 0) {
+    if (thread_stdin != NULL && wait_for_stream_input(thread_stdin) < 0) {
         return EOF;
     }
     va_start (ap, format);
@@ -569,7 +579,7 @@ size_t ios_fread(void *restrict ptr, size_t size, size_t nitems, FILE *restrict 
         requested = size * nitems;
     }
     if (ios_stream_buffered_input(stream) < requested &&
-        ios_wait_for_fd_or_cancel(fileno(stream), POLLIN, -1) < 0) {
+        wait_for_stream_input(stream) < 0) {
         return 0;
     }
     return fread(ptr, size, nitems, stream);
@@ -585,7 +595,7 @@ int ios_fgetc(FILE *stream) {
         return EOF;
     }
     if (ios_stream_buffered_input(stream) == 0 &&
-        ios_wait_for_fd_or_cancel(fileno(stream), POLLIN, -1) < 0) {
+        wait_for_stream_input(stream) < 0) {
         return EOF;
     }
     return fgetc(stream);
@@ -601,7 +611,7 @@ char *ios_fgets(char *restrict s, int size, FILE *restrict stream) {
         return NULL;
     }
     if (!ios_fgets_satisfied_by_buffer(stream, size) &&
-        ios_wait_for_fd_or_cancel(fileno(stream), POLLIN, -1) < 0) {
+        wait_for_stream_input(stream) < 0) {
         return NULL;
     }
     return fgets(s, size, stream);
@@ -661,14 +671,12 @@ int ios_putw(int w, FILE *stream) {
 // Fake process IDs to go with fake forking:
 // You will still need to edit your code to make sure you go through both branches.
 #define IOS_MAX_THREADS 128
-static pthread_t thread_ids[IOS_MAX_THREADS];
+static _Atomic(pthread_t) thread_ids[IOS_MAX_THREADS];
 static int previousPid[IOS_MAX_THREADS];
 
-static int pid_overflow = 0;
 static __thread pid_t current_pid = 0;
 // We need to lock current_pid during operations
 pthread_mutex_t pid_mtx = PTHREAD_MUTEX_INITIALIZER;
-_Atomic(int) cleanup_counter = 0;
 static pid_t last_allocated_pid = 0;
 
 
@@ -676,7 +684,7 @@ static pid_t last_allocated_pid = 0;
 
 inline pthread_t ios_getThreadId(pid_t pid) {
     // return ios_getLastThreadId(); // previous behaviour
-    if (pid >= IOS_MAX_THREADS) { return -1; }
+    if (pid < 0 || pid >= IOS_MAX_THREADS) return NULL;
     return thread_ids[pid];
 }
 
@@ -684,68 +692,24 @@ inline pthread_t ios_getThreadId(pid_t pid) {
 // never to a PID slot allocated before a command has acquired the cwd.
 void newPreviousDirectory(void) {}
 
-// We do not recycle process ids too quickly to avoid collisions.
-//
-// IMPORTANT: pid_mtx is now held only briefly here, just long enough to
-// serialize slot allocation between concurrent ios_fork() callers. It is
-// released before this function returns. The previous design left it locked
-// until ios_storeThreadId() — which had two consequences we needed to fix:
-//
-//   1. Same-thread reentrancy deadlock: any code path that called ios_fork()
-//      again on the same thread before ios_storeThreadId() ran (capture_command_output
-//      under a wrapping ios_execute_sequential, etc.) would block on pid_mtx
-//      held by itself.
-//
-//   2. Cross-thread pthread_mutex_unlock UB: ios_storeThreadId() runs on the
-//      worker thread spawned by run_function, but the lock was acquired by
-//      the parent thread that called ios_fork(). pthread_mutex_unlock() from
-//      a non-owning thread is undefined behavior on PTHREAD_MUTEX_NORMAL,
-//      and on Darwin it progressively corrupts the mutex — eventually hanging
-//      every chdir() (when chdir was still using pid_mtx) and other callers.
-//
-// The "in-flight" property of an allocated pid is now expressed entirely by
-// the sentinel `thread_ids[pid] == -1`, with no implicit lock state. Reads
-// of thread_ids[] in ios_waitpid() rely on cache coherence + the optnone
-// attribute on the spin loop (already in place).
-void storeEnvironment(char* envp[]);
-static inline const pid_t ios_nextAvailablePid(void) {
-    while (cleanup_counter > 0) { } // Don't start a command while another is ending.
+// Reserve one positive slot. Cleanup releases slots under the same mutex,
+// so never wait here for another worker to finish. Keep the parent pid
+// unchanged on failure.
+static pid_t ios_nextAvailablePid(void) {
     pthread_mutex_lock(&pid_mtx);
-    int previousPidId = current_pid;
-    if (!pid_overflow && (last_allocated_pid < IOS_MAX_THREADS - 1)
-        && (thread_ids[last_allocated_pid+1] == 0)) {
-        current_pid = last_allocated_pid + 1;
-        last_allocated_pid = current_pid;
-        thread_ids[current_pid] = -1; // Not yet started
-        previousPid[current_pid] = previousPidId;
+    for (int remaining = IOS_MAX_THREADS - 1; remaining > 0; --remaining) {
+        pid_t candidate = last_allocated_pid % (IOS_MAX_THREADS - 1) + 1;
+        last_allocated_pid = candidate;
+        if (thread_ids[candidate] != NULL) continue;
+        previousPid[candidate] = current_pid;
+        thread_ids[candidate] = (pthread_t)-1;
+        current_pid = candidate;
         pthread_mutex_unlock(&pid_mtx);
-        return current_pid;
+        return candidate;
     }
-    // We've already started more than IOS_MAX_THREADS threads.
-    if (!pid_overflow) current_pid = 0; // first time over the limit
-    pid_overflow = 1;
-    while (1) {
-        current_pid = last_allocated_pid + 1;
-        last_allocated_pid = current_pid;
-        if (current_pid >= IOS_MAX_THREADS) {
-            current_pid = 1;
-            last_allocated_pid = 1;
-        }
-        pthread_t thread_pid = ios_getThreadId(current_pid);
-        if (thread_pid == 0) { // We found a not-active pid
-            thread_ids[current_pid] = -1; // Not yet started
-            previousPid[current_pid] = previousPidId;
-            pthread_mutex_unlock(&pid_mtx);
-            return current_pid;
-        }
-        // Dangerous: if the process is already killed, this wil crash
-        /*
-        if (pthread_kill(thread_pid, 0) != 0) {
-            thread_ids[current_pid] = 0;
-            return current_pid; // not running anymore
-        }
-        */
-    }
+    pthread_mutex_unlock(&pid_mtx);
+    errno = EAGAIN;
+    return -1;
 }
 
 inline void ios_storeThreadId(pthread_t thread) {
@@ -770,7 +734,7 @@ inline void ios_storeThreadId(pthread_t thread) {
     // relaxed memory model an allocator could scan a stale thread_ids[] or
     // see a torn previousPid[] update relative to its sentinel transition.
     pthread_mutex_lock(&pid_mtx);
-    if (thread_ids[current_pid] == -1) {
+    if (thread_ids[current_pid] == (pthread_t)-1) {
         if (thread == 0) {
             pid_t released = current_pid;
             current_pid = previousPid[released];
@@ -857,6 +821,7 @@ void ios_releaseBackgroundThread(pthread_t thread) {
 }
 
 void ios_releaseThreadId(pid_t pid) {
+    if (pid <= 0 || pid >= IOS_MAX_THREADS) return;
     pthread_mutex_lock(&pid_mtx);
     if (thread_ids[pid] != 0) {
         current_pid = previousPid[pid];
@@ -1053,7 +1018,6 @@ void warnc(int code, const char *fmt, ...) {
         va_start(argptr, fmt);
         fputs(": ", thread_stderr);
         vfprintf(thread_stderr, fmt, argptr);
-        vwarn(fmt, argptr);
         va_end(argptr);
     }
     fputs(": ", thread_stderr);

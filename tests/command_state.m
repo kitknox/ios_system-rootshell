@@ -1,5 +1,6 @@
 #import <ios_system/ios_system.h>
 #include <assert.h>
+#include "../ios_session_manager.h"
 #include <mach/mach.h>
 #include <poll.h>
 #include <signal.h>
@@ -485,10 +486,47 @@ static void completion(ios_command_t *cmd, int code, void *data) {
     dispatch_semaphore_signal(finished);
 }
 
+static void startupCancellationTest(NSString *work) {
+    // The fixture cancels from its initializer, after curl has reserved its
+    // process-wide slot but before the dispatcher starts a worker.
+    NSString *library = [work stringByAppendingPathComponent:@"startup_cancel.dylib"];
+    NSString *plist = path(@"startup.plist");
+    NSDictionary *commands = @{@"curl": @[library, @"startup_test_main", @"", @"no"]};
+    assert([commands writeToFile:plist atomically:YES]);
+    assert(!addCommandList(plist));
+
+    ios_session_ref_t *ref = ios_session_get(&A);
+    assert(ref);
+    sessionParameters *session = ios_session_get_params(ref);
+    int depth = session->numCommand;
+    int descriptors = openDescriptors();
+    assert(ios_setenv("CANCEL_STARTUP", "1", 1) == 0);
+    ios_async_options_t opts = ios_async_default_options();
+    opts.session = (void *)&A;
+    // ios_system_sync launches via ios_system_async and joins the handle.
+    assert(ios_system_sync("curl > startup-output", &opts) == 130);
+    assert(session->numCommand == depth && session->isMainThread);
+    assert(openDescriptors() == descriptors);
+    assert(ios_unsetenv("CANCEL_STARTUP") == 0);
+    assert(ios_system_sync("curl > startup-output", &opts) == 0);
+    assert([readFile(@"startup-output") isEqualToString:@"started\n"]);
+    assert(session->numCommand == depth && session->isMainThread);
+    assert(openDescriptors() == descriptors);
+    ios_session_release(ref);
+    puts("Command startup cancellation and immediate retry passed");
+}
+
 static void cancellationTests(void) {
     // Replace a known command in this test process to control the precise
     // point of cancellation, after one path was already queued for -exec +.
     registerCommandFunction(@"touch", testCommand);
+    put(@"preserved", @"original");
+    assert(ios_system("echo $(touch cancel) > preserved") == 130);
+    assert([readFile(@"preserved") isEqualToString:@"original"]);
+    assert(ios_system("touch cancel ; touch pending") == 130);
+    assert(ios_system("touch cancel && touch pending") == 130);
+    assert(ios_system("touch cancel || touch pending") == 130);
+    assert(pendingRuns == 0);
     assert(ios_system("find lines -exec touch pending {} + -exec touch cancel \\;") == 130);
     assert(pendingRuns == 0);
     expect(@"find lines -exec touch pending {} +", @"");
@@ -521,6 +559,16 @@ static void cancellationTests(void) {
     assert(ios_command_wait(cmd) == -1);
     ios_command_release(cmd);
     opts.output = opts.error = NULL;
+    // Wait for the timed-out nested worker to actually unwind before
+    // checking that its caller never opened the output redirection.
+    cmd = ios_system_async("echo $(touch block) > preserved", &opts);
+    assert(cmd);
+    assert(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
+    assert(ios_command_wait(cmd) == -1);
+    dispatch_semaphore_signal(resumeWorker);
+    assert(dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
+    ios_command_release(cmd);
+    assert([readFile(@"preserved") isEqualToString:@"original"]);
     assert(ios_system_timeout("touch pending", &opts, 0) == -1);
     assert(dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
     assert(pendingRuns == 1);
@@ -567,6 +615,7 @@ int main(int argc, char **argv) {
         copies();
         resourceTests();
         dateTests();
+        startupCancellationTest(@(resolved));
         cancellationTests();
     }
     return 0;

@@ -12,6 +12,9 @@
 #include <time.h>
 #include <stdatomic.h>
 
+extern bool ios_sessionCancelRequested(void);
+extern int ios_sessionCancelFD(void);
+
 // Default configuration
 #define DEFAULT_BUFFER_SIZE (64 * 1024)  // 64KB
 #define DEFAULT_TIMEOUT_MS -1             // Infinite
@@ -147,8 +150,16 @@ static size_t ring_buffer_read(ios_buffered_pipe_t* pipe, void* buffer, size_t s
  */
 static int wait_with_timeout(pthread_cond_t* cond, pthread_mutex_t* mutex, int timeout_ms) {
     if (timeout_ms < 0) {
-        // Infinite wait
-        return pthread_cond_wait(cond, mutex);
+        // Without a session there is no cancellation to observe. Otherwise
+        // count one logical wait and back off for long-lived idle readers.
+        if (ios_sessionCancelFD() < 0) return pthread_cond_wait(cond, mutex);
+        struct timespec interval = { .tv_nsec = 50000000 };
+        while (!ios_sessionCancelRequested()) {
+            int result = pthread_cond_timedwait_relative_np(cond, mutex, &interval);
+            if (result != ETIMEDOUT) return result;
+            if (interval.tv_nsec < 200000000) interval.tv_nsec *= 2;
+        }
+        return EINTR;
     } else if (timeout_ms == 0) {
         // Non-blocking
         return ETIMEDOUT;
@@ -246,7 +257,7 @@ ssize_t ios_pipe_write_timeout(ios_buffered_pipe_t* pipe, const void* data,
 
     if (atomic_load(&pipe->read_closed)) {
         errno = EPIPE;
-        return 0;  // Reader closed, pretend success
+        return -1;
     }
 
     pthread_mutex_lock(&pipe->mutex);
@@ -281,10 +292,9 @@ ssize_t ios_pipe_write_timeout(ios_buffered_pipe_t* pipe, const void* data,
         atomic_fetch_add(&pipe->writer_waits, 1);
 
         int wait_result = wait_with_timeout(&pipe->space_available, &pipe->mutex, timeout_ms);
-
-        if (wait_result == ETIMEDOUT) {
+        if (wait_result != 0) {
             pthread_mutex_unlock(&pipe->mutex);
-            errno = ETIMEDOUT;
+            errno = wait_result;
             return total_written > 0 ? (ssize_t)total_written : -1;
         }
     }
@@ -345,10 +355,9 @@ ssize_t ios_pipe_read_timeout(ios_buffered_pipe_t* pipe, void* buffer,
         atomic_fetch_add(&pipe->reader_waits, 1);
 
         int wait_result = wait_with_timeout(&pipe->data_available, &pipe->mutex, timeout_ms);
-
-        if (wait_result == ETIMEDOUT) {
+        if (wait_result != 0) {
             pthread_mutex_unlock(&pipe->mutex);
-            errno = ETIMEDOUT;
+            errno = wait_result;
             return total_read > 0 ? (ssize_t)total_read : -1;
         }
     }

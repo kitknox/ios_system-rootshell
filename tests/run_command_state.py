@@ -54,13 +54,16 @@ def main(work):
                 result.check_returncode()
     check_flags(build)
     sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
-    subprocess.run([
+    compiler = [
         "xcrun", "clang", "-target", f"{platform.machine()}-apple-ios18.0-macabi", "-isysroot", sdk,
         "-iframework", f"{sdk}/System/iOSSupport/System/Library/Frameworks",
         "-F", products, f"-Wl,-rpath,{products}", "-framework", "Foundation", "-framework", "ios_system",
         *(["-fsanitize=address"] if sanitize else []),
-        "-fobjc-arc", ROOT / "tests/command_state.m", "-o", work / "test",
-    ], check=True)
+        "-fobjc-arc",
+    ]
+    subprocess.run([*compiler, "-dynamiclib", ROOT / "tests/startup_cancel.m",
+                    "-o", work / "startup_cancel.dylib"], check=True)
+    subprocess.run([*compiler, ROOT / "tests/command_state.m", "-o", work / "test"], check=True)
     (work / "commandDictionary.plist").write_bytes((ROOT / "Resources/commandDictionary.plist").read_bytes())
     # Keep the process cwd, test files and temporary sort data in this new directory.
     result = subprocess.run([work / "test", work], cwd=work, stderr=subprocess.PIPE,

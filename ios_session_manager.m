@@ -291,53 +291,34 @@ ios_session_ref_t* ios_session_get(const void* sessionId) {
     return ref;
 }
 
-/**
- * Release a reference to a session
- */
+// The bucket writer owns both the last-reference decision and unlink.
+// A replacement with the same key may already be at the head of the bucket.
+static void remove_if_unused_locked(size_t bucket, sessionParameters *session) {
+    if (!atomic_load(&session->is_destroying) || atomic_load(&session->ref_count) != 0) return;
+    session_entry_t **link = &g_session_table.buckets[bucket];
+    while (*link && (*link)->session != session) link = &(*link)->next;
+    assert(*link);
+    session_entry_t *entry = *link;
+    *link = entry->next;
+    ios_session_cleanup_params(session);
+    pthread_rwlock_destroy(&session->rwlock);
+    free(session);
+    free(entry);
+    atomic_fetch_sub(&g_session_table.total_sessions, 1);
+}
+
 void ios_session_release(ios_session_ref_t* ref) {
-    if (ref == NULL) {
-        return;
-    }
-
-    sessionParameters* session = ref->session;
-    const void* session_id = ref->session_id;
-
-    // Free the reference structure
+    if (!ref) return;
+    size_t bucket = hash_session_id(ref->session_id);
+    sessionParameters *session = ref->session;
     free(ref);
 
-    // Decrement reference count
-    int prev_count = atomic_fetch_sub(&session->ref_count, 1);
+    pthread_rwlock_wrlock(&g_session_table.bucket_locks[bucket]);
+    int previous = atomic_fetch_sub(&session->ref_count, 1);
+    assert(previous > 0);
+    if (previous == 1) remove_if_unused_locked(bucket, session);
+    pthread_rwlock_unlock(&g_session_table.bucket_locks[bucket]);
     atomic_fetch_sub(&g_session_table.total_refs, 1);
-
-    assert(prev_count > 0);  // Sanity check
-
-    // If this was the last reference and session is marked for destruction, cleanup
-    if (prev_count == 1 && atomic_load(&session->is_destroying)) {
-        size_t bucket_idx = hash_session_id(session_id);
-
-        pthread_rwlock_wrlock(&g_session_table.bucket_locks[bucket_idx]);
-
-        // Find and remove from hash table
-        session_entry_t** entry_ptr = &g_session_table.buckets[bucket_idx];
-        while (*entry_ptr != NULL) {
-            if ((*entry_ptr)->session == session) {
-                session_entry_t* to_free = *entry_ptr;
-                *entry_ptr = to_free->next;
-
-                // Cleanup session
-                ios_session_cleanup_params(session);
-                pthread_rwlock_destroy(&session->rwlock);
-                free(session);
-                free(to_free);
-
-                atomic_fetch_sub(&g_session_table.total_sessions, 1);
-                break;
-            }
-            entry_ptr = &(*entry_ptr)->next;
-        }
-
-        pthread_rwlock_unlock(&g_session_table.bucket_locks[bucket_idx]);
-    }
 }
 
 /**
@@ -372,49 +353,16 @@ void ios_session_write_unlock(sessionParameters* session) {
  */
 bool ios_session_delete(const void* sessionId) {
     ios_session_manager_init();
-
-    size_t bucket_idx = hash_session_id(sessionId);
-
-    pthread_rwlock_rdlock(&g_session_table.bucket_locks[bucket_idx]);
-    session_entry_t* entry = session_table_lookup_locked(sessionId, bucket_idx);
-
-    if (entry == NULL) {
-        pthread_rwlock_unlock(&g_session_table.bucket_locks[bucket_idx]);
-        return false;
+    size_t bucket = hash_session_id(sessionId);
+    pthread_rwlock_wrlock(&g_session_table.bucket_locks[bucket]);
+    session_entry_t *entry = session_table_lookup_locked(sessionId, bucket);
+    bool found = entry != NULL;
+    if (found) {
+        atomic_store(&entry->session->is_destroying, true);
+        remove_if_unused_locked(bucket, entry->session);
     }
-
-    // Mark session for destruction
-    atomic_store(&entry->session->is_destroying, true);
-
-    // If no references, delete immediately; otherwise wait for last release
-    bool has_refs = (atomic_load(&entry->session->ref_count) > 0);
-    pthread_rwlock_unlock(&g_session_table.bucket_locks[bucket_idx]);
-
-    if (!has_refs) {
-        // No references, safe to delete now
-        pthread_rwlock_wrlock(&g_session_table.bucket_locks[bucket_idx]);
-
-        session_entry_t** entry_ptr = &g_session_table.buckets[bucket_idx];
-        while (*entry_ptr != NULL) {
-            if ((*entry_ptr)->session_id == sessionId) {
-                session_entry_t* to_free = *entry_ptr;
-                *entry_ptr = to_free->next;
-
-                ios_session_cleanup_params(to_free->session);
-                pthread_rwlock_destroy(&to_free->session->rwlock);
-                free(to_free->session);
-                free(to_free);
-
-                atomic_fetch_sub(&g_session_table.total_sessions, 1);
-                break;
-            }
-            entry_ptr = &(*entry_ptr)->next;
-        }
-
-        pthread_rwlock_unlock(&g_session_table.bucket_locks[bucket_idx]);
-    }
-
-    return true;
+    pthread_rwlock_unlock(&g_session_table.bucket_locks[bucket]);
+    return found;
 }
 
 /**
@@ -462,16 +410,32 @@ void ios_cancel_release(ios_cancel_scope_t *scope) {
     free(scope);
 }
 
-ios_cancel_scope_t *ios_session_begin_async(sessionParameters *session) {
+static void clear_cancel_locked(sessionParameters *session) {
+    if (atomic_exchange(&session->cancel.requested, false) && session->cancel.read_fd >= 0) {
+        char buffer[32];
+        while (read(session->cancel.read_fd, buffer, sizeof(buffer)) < 0 && errno == EINTR) {}
+    }
+}
+
+// A submission snapshots the global sequence without creating a session.
+// Only a later cancellation of this particular session affects the command.
+static _Atomic(uint64_t) cancel_generation;
+uint64_t ios_cancel_generation(void) {
+    return atomic_load(&cancel_generation);
+}
+
+ios_cancel_scope_t *ios_session_begin_async(sessionParameters *session, uint64_t submitted) {
     ios_cancel_scope_t *scope = malloc(sizeof(*scope));
     if (!scope || !init_cancel(scope)) {
         free(scope);
         return NULL;
     }
     pthread_mutex_lock(&cancel_lock);
+    // Existing workers retain their own wake bytes, even after a new launch.
+    if (submitted < session->last_cancel) ios_cancel_request(scope);
+    else clear_cancel_locked(session);
     scope->next = session->cancel.next;
     session->cancel.next = scope;
-    if (atomic_load(&session->cancel.requested)) ios_cancel_request(scope);
     pthread_mutex_unlock(&cancel_lock);
     return scope;
 }
@@ -494,7 +458,6 @@ void ios_session_init_params(sessionParameters* sp) {
     sp->aliases = (__bridge_retained void *)[NSMutableDictionary new];
     sp->isMainThread = true;
     sp->current_command_root_thread = 0;
-    sp->lastThreadId = 0;
     sp->mainThreadId = 0;
     sp->stdin = stdin;
     sp->stdout = stdout;
@@ -519,6 +482,7 @@ void ios_session_init_params(sessionParameters* sp) {
     strcpy(sp->columns, "80");
     strcpy(sp->lines, "80");  // Match original (was "80" not "25")
     sp->activePager = false;
+    sp->last_cancel = 0;
     init_cancel(&sp->cancel);
 
     // Capture the host directory before the first command starts. A session
@@ -575,6 +539,7 @@ int ios_session_request_cancel(sessionParameters* session) {
     // Explicit session cancellation reaches every active command. A handle
     // timeout only signals that handle's own scope.
     pthread_mutex_lock(&cancel_lock);
+    session->last_cancel = atomic_fetch_add(&cancel_generation, 1) + 1;
     for (ios_cancel_scope_t *s = &session->cancel; s; s = s->next)
         ios_cancel_request(s);
     pthread_mutex_unlock(&cancel_lock);
@@ -584,10 +549,7 @@ int ios_session_request_cancel(sessionParameters* session) {
 void ios_session_clear_cancel(sessionParameters* session) {
     if (!session) return;
     pthread_mutex_lock(&cancel_lock);
-    if (atomic_exchange(&session->cancel.requested, false) && session->cancel.read_fd >= 0) {
-        char buffer[32];
-        while (read(session->cancel.read_fd, buffer, sizeof(buffer)) < 0 && errno == EINTR) {}
-    }
+    clear_cancel_locked(session);
     pthread_mutex_unlock(&cancel_lock);
 }
 

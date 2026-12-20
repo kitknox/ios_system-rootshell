@@ -48,6 +48,7 @@ struct _ios_command_handle {
     // Timeout support
     int timeout_ms;
     uint64_t deadline_ns;
+    uint64_t submitted_generation;
     sessionParameters *active_session;  // Borrowed while dispatch owns the session
     ios_cancel_scope_t *cancel;
     bool worker_done;
@@ -69,19 +70,23 @@ bool ios_async_should_stop(void) {
     return pendingCommand && (atomic_load(&pendingCommand->kill_requested) || check_timeout(pendingCommand));
 }
 
-// Called after clearing the previous command's cancellation flag. Serialize
-// registration with timeout/kill so a stop cannot be lost before worker startup.
+// Serialize registration with timeout/kill. Session cancellation is checked
+// against submission time, including while the command was waiting for cwd.
 int ios_async_begin_dispatch(sessionParameters *session) {
     ios_command_t *cmd = pendingCommand;
-    if (!cmd) return 0;
+    if (!cmd) {
+        ios_session_clear_cancel(session);
+        return ios_sessionCancelRequested() ? 130 : 0;
+    }
     pthread_mutex_lock(&cmd->mutex);
     int result = 0;
     if (ios_async_should_stop()) {
         result = 130;
     } else {
         cmd->active_session = session;
-        cmd->cancel = ios_current_cancel = ios_session_begin_async(session);
+        cmd->cancel = ios_current_cancel = ios_session_begin_async(session, cmd->submitted_generation);
         if (!cmd->cancel) result = 1;
+        else if (ios_sessionCancelRequested()) result = 130;
     }
     pthread_mutex_unlock(&cmd->mutex);
     return result;
@@ -245,6 +250,8 @@ ios_command_t* ios_system_async(const char* command, const ios_async_options_t* 
     if (!cmd) {
         return NULL;
     }
+
+    cmd->submitted_generation = ios_cancel_generation();
 
     // Copy command string
     cmd->command = strdup(command);

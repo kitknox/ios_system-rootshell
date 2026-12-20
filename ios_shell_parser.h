@@ -19,6 +19,9 @@
 extern "C" {
 #endif
 
+// Bound simultaneous capture pipes, reader threads and recursive dispatch.
+enum { IOS_SUBSTITUTION_MAX_DEPTH = 8 };
+
 // Operator type for command chaining
 typedef enum {
     IOS_OP_NONE = 0,      // No operator (last command in chain)
@@ -34,6 +37,10 @@ typedef struct _ios_cmd_node {
     ios_shell_operator_t next_op;       // Operator connecting to next command
 } ios_cmd_node_t;
 
+// Find an unquoted list operator outside command substitutions.
+char *ios_find_list_operator(const char *input, const char *token);
+int ios_run_synchronously(const char *command);
+
 /**
  * Expand command substitutions in input string
  *
@@ -42,11 +49,10 @@ typedef struct _ios_cmd_node {
  *
  * @param input The input string to expand
  * @return New string with substitutions expanded (caller must free if != input),
- *         or the original input pointer if no substitutions found
+ *         original input if unchanged, or NULL on capture failure (errno set)
  *
  * Thread-safe: Uses thread-local streams
  */
-int ios_run_synchronously(const char *command);
 char* ios_expand_substitutions(const char* input);
 
 /**

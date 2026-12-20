@@ -12,9 +12,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 // External declarations from ios_system.m
-extern char* strstrquoted(char* str1, char* str2);
 extern __thread FILE* thread_stdin;
 extern __thread FILE* thread_stdout;
 extern __thread FILE* thread_stderr;
@@ -77,8 +79,31 @@ static char* find_matching_paren(const char* start) {
     while (*start) {
         char ch = *start;
         if (!ios_shell_step(&start, &quote, NULL)) continue;
+        if (ch == '`') {
+            char *end = ios_shell_find(start, "`");
+            if (!end) return NULL;
+            start = end + 1;
+            continue;
+        }
         if (ch == '(') depth++;
         if (ch == ')' && --depth == 0) return (char *)start - 1;
+    }
+    return NULL;
+}
+
+// List operators inside a substitution belong to the nested dispatch.
+char *ios_find_list_operator(const char *input, const char *token) {
+    char quote = 0;
+    size_t length = strlen(token);
+    while (*input) {
+        const char *start = input;
+        if (!ios_shell_step(&input, &quote, NULL)) continue;
+        if (!strncmp(start, token, length)) return (char *)start;
+        if (*start == '`' || (*start == '$' && *input == '(')) {
+            char *end = *start == '`' ? ios_shell_find(input, "`") : find_matching_paren(input + 1);
+            if (!end) return NULL;
+            input = end + 1;
+        }
     }
     return NULL;
 }
@@ -106,6 +131,8 @@ static char* string_replace_range(const char* original,
     char *out = result + prefix_len;
     for (size_t i = 0; i < replacement_len; i++) {
         char c = replacement[i];
+        // The argv parser uses spaces for unquoted field boundaries.
+        if (c == '\n' || c == '\t') c = ' ';
         if (strchr("\\'\";&|<>$`()~*?[", c)) *out++ = '\\';
         *out++ = c;
     }
@@ -115,6 +142,55 @@ static char* string_replace_range(const char* original,
 
 #pragma mark - Command Output Capture
 
+// Match rootshell's ShellCommandCapture. Share the byte budget across all
+// substitutions in one expansion, including nested synchronous dispatches.
+enum { captureLimit = 4 * 1024 * 1024 };
+typedef struct {
+    size_t remaining;
+    unsigned depth;
+    int error;
+} capture_budget_t;
+static __thread capture_budget_t *activeBudget;
+
+typedef struct {
+    int fd;
+    size_t limit, length;
+    char *bytes;
+    int error;
+} capture_reader_t;
+
+static void *drain_capture(void *context) {
+    capture_reader_t *reader = context;
+    size_t capacity = 0;
+    char chunk[16384];
+    for (;;) {
+        ssize_t count = read(reader->fd, chunk, sizeof(chunk));
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) {
+            if (count < 0) reader->error = errno;
+            break;
+        }
+        if ((size_t)count > reader->limit - reader->length) {
+            reader->error = EFBIG;
+            break;
+        }
+        if (reader->length + count > capacity) {
+            capacity = MIN(reader->limit, MAX(capacity * 2, sizeof(chunk)));
+            char *bytes = realloc(reader->bytes, capacity + 1);
+            if (!bytes) {
+                reader->error = ENOMEM;
+                break;
+            }
+            reader->bytes = bytes;
+        }
+        memcpy(reader->bytes + reader->length, chunk, count);
+        reader->length += count;
+    }
+    // Early close wakes a blocked writer with EPIPE, including on overflow.
+    close(reader->fd);
+    return NULL;
+}
+
 /**
  * Capture stdout from executing a command (for substitution)
  * Note: Mutex is already unlocked by ios_system.m before calling
@@ -122,6 +198,11 @@ static char* string_replace_range(const char* original,
 static char* capture_command_output(const char* command) {
     if (command == NULL || strlen(command) == 0) {
         return strdup("");
+    }
+
+    if (activeBudget->depth >= IOS_SUBSTITUTION_MAX_DEPTH) {
+        errno = ELOOP;
+        return NULL;
     }
 
     // Save current_pid so we can restore it after our synchronous ios_fork+
@@ -139,19 +220,34 @@ static char* capture_command_output(const char* command) {
 
     IOS_TRACE(@"[ios_shell_parser] Capturing output of: %s", command);
 
-    // Create pipe for capturing output
     int pipefd[2];
-    if (pipe(pipefd) != 0) {
-        IOS_TRACE(@"[ios_shell_parser] Failed to create pipe for substitution");
-        return strdup("");
-    }
-
-    // Create FILE* for write end
-    FILE* write_stream = fdopen(pipefd[1], "w");
-    if (write_stream == NULL) {
+    if (pipe(pipefd) != 0) return NULL;
+    FILE *write_stream = fcntl(pipefd[1], F_SETNOSIGPIPE, 1) == 0 ? fdopen(pipefd[1], "w") : NULL;
+    if (!write_stream) {
+        int error = errno;
         close(pipefd[0]);
         close(pipefd[1]);
-        return strdup("");
+        errno = error;
+        return NULL;
+    }
+
+    pid_t pid = ios_fork();
+    if (pid < 0) {
+        int error = errno;
+        close(pipefd[0]);
+        fclose(write_stream);
+        errno = error;
+        return NULL;
+    }
+    capture_reader_t reader = { .fd = pipefd[0], .limit = activeBudget->remaining };
+    pthread_t drain;
+    int error = pthread_create(&drain, NULL, drain_capture, &reader);
+    if (error) {
+        ios_storeThreadId(0);
+        close(reader.fd);
+        fclose(write_stream);
+        errno = error;
+        return NULL;
     }
 
     // Borrow the capture stream for the entire command, including pipelines
@@ -159,9 +255,10 @@ static char* capture_command_output(const char* command) {
     FILE *saved_stdout = thread_stdout;
     thread_stdout = write_stream;
 
-    pid_t pid = ios_fork();
-    (void)ios_run_synchronously(command);  // Execute command, output goes to pipe
+    activeBudget->depth++;
+    int status = ios_run_synchronously(command);
     ios_waitpid(pid);
+    activeBudget->depth--;
 
     // Restore the outer pid so the post-substitution work in the calling
     // ios_system continues to dispatch under the wrapping caller's pid.
@@ -171,42 +268,34 @@ static char* capture_command_output(const char* command) {
     // the outer ios_system would land on the released inner slot.
     ios_setCurrentPid(saved_outer_pid);
 
-
     thread_stdout = saved_stdout;
     fclose(write_stream);
 
-    // Read all output from pipe
-    size_t capacity = 4096;
-    size_t total = 0;
-    char* buffer = malloc(capacity);
-    if (buffer == NULL) {
-        close(pipefd[0]);
-        return strdup("");
+    pthread_join(drain, NULL);
+    // Ordinary nonzero statuses can still supply output. An interrupted
+    // substitution must never hand partial output to its caller.
+    if (status == 130 || ios_sessionCancelRequested()) {
+        free(reader.bytes);
+        errno = ECANCELED;
+        return NULL;
     }
-
-    ssize_t n;
-    while ((n = read(pipefd[0], buffer + total, capacity - total - 1)) > 0) {
-        total += n;
-        if (total >= capacity - 1) {
-            capacity *= 2;
-            char* new_buffer = realloc(buffer, capacity);
-            if (new_buffer == NULL) {
-                buffer[total] = '\0';
-                break;
-            }
-            buffer = new_buffer;
-        }
+    if (activeBudget->error || reader.error || reader.length > activeBudget->remaining) {
+        free(reader.bytes);
+        errno = activeBudget->error ?: reader.error ?: EFBIG;
+        return NULL;
     }
+    activeBudget->remaining -= reader.length;
+    size_t total = reader.length;
+    char *buffer = reader.bytes;
+    if (!buffer) return strdup("");
     buffer[total] = '\0';
-
-    close(pipefd[0]);
 
     // Strip trailing newlines (standard shell behavior)
     while (total > 0 && (buffer[total-1] == '\n' || buffer[total-1] == '\r')) {
         buffer[--total] = '\0';
     }
 
-    IOS_TRACE(@"[ios_shell_parser] Captured %zu bytes: '%s'", total, buffer);
+    IOS_TRACE(@"[ios_shell_parser] Captured %zu bytes", total);
 
     return buffer;
 }
@@ -221,100 +310,48 @@ char* ios_expand_substitutions(const char* input) {
         return (char*)input;  // No substitutions
     }
 
-    char* result = strdup(input);
-    if (result == NULL) return (char*)input;
+    capture_budget_t budget = { .remaining = captureLimit };
+    bool owner = !activeBudget;
+    if (owner) activeBudget = &budget;
+    char *result = (char *)input;
 
-    bool modified = false;
-
-    // Handle $() syntax (can be nested, so process from innermost)
-    while (true) {
-        // Find $( - we need to find the innermost one first
-        // So scan for $( and check for nesting
-        char* dollar_paren = strstr(result, "$(");
-        if (dollar_paren == NULL) break;
-
-        // Check if inside quotes using strstrquoted
-        char* quoted_check = strstrquoted(result, "$(");
-        if (quoted_check == NULL) break;  // Inside quotes, skip
-
-        dollar_paren = quoted_check;
-
-        // Find matching )
-        char* close_paren = find_matching_paren(dollar_paren + 2);
-        if (close_paren == NULL) {
-            // Unmatched, leave as literal
-            IOS_TRACE(@"[ios_shell_parser] Unmatched $( in: %s", input);
-            break;
-        }
-
-        // Extract inner command
-        size_t cmd_len = close_paren - (dollar_paren + 2);
-        char* inner_cmd = strndup(dollar_paren + 2, cmd_len);
-        if (inner_cmd == NULL) break;
-
-        // Recursively expand any nested substitutions in inner command
-        char* expanded_inner = ios_expand_substitutions(inner_cmd);
-        if (expanded_inner != inner_cmd) {
-            free(inner_cmd);
-            inner_cmd = expanded_inner;
-        }
-
-        // Execute and capture output
-        char* output = capture_command_output(inner_cmd);
-        free(inner_cmd);
-
-        // Replace $(cmd) with output
-        char* new_result = string_replace_range(result, dollar_paren, close_paren + 1, output);
+    // Select the first outer substitution. Its command goes through normal
+    // list selection before any nested substitution is expanded.
+    for (;;) {
+        char *dollar = ios_shell_find(result, "$(");
+        char *tick = ios_shell_find(result, "`");
+        if (!dollar && !tick) break;
+        bool parens = dollar && (!tick || dollar < tick);
+        char *start = parens ? dollar : tick;
+        char *inner = start + (parens ? 2 : 1);
+        char *end = parens ? find_matching_paren(inner) : ios_shell_find(inner, "`");
+        if (!end) break;
+        char *command = strndup(inner, end - inner);
+        char *output = command ? capture_command_output(command) : NULL;
+        char *next = output ? string_replace_range(result, start, end + 1, output) : NULL;
+        int error = errno;
+        free(command);
         free(output);
-
-        if (new_result != NULL) {
-            free(result);
-            result = new_result;
-            modified = true;
-        } else {
+        if (result != input) free(result);
+        result = next;
+        if (!result) {
+            errno = activeBudget->error = error ?: ENOMEM;
             break;
         }
     }
-
-    // Handle backtick syntax (cannot be nested)
-    while (true) {
-        char* backtick1 = ios_shell_find(result, "`");
-        if (backtick1 == NULL) break;
-
-        char* backtick2 = ios_shell_find(backtick1 + 1, "`");
-        if (backtick2 == NULL) {
-            // Unmatched backtick
-            IOS_TRACE(@"[ios_shell_parser] Unmatched backtick in: %s", input);
-            break;
-        }
-
-        // Extract inner command
-        size_t cmd_len = backtick2 - (backtick1 + 1);
-        char* inner_cmd = strndup(backtick1 + 1, cmd_len);
-        if (inner_cmd == NULL) break;
-
-        // Execute and capture output
-        char* output = capture_command_output(inner_cmd);
-        free(inner_cmd);
-
-        // Replace `cmd` with output
-        char* new_result = string_replace_range(result, backtick1, backtick2 + 1, output);
-        free(output);
-
-        if (new_result != NULL) {
-            free(result);
-            result = new_result;
-            modified = true;
-        } else {
-            break;
+    if (owner) {
+        activeBudget = NULL;
+        if (!result) {
+            if (budget.error == ELOOP)
+                fprintf(thread_stderr, "ios_system: command substitution nesting exceeds %d levels\n",
+                        IOS_SUBSTITUTION_MAX_DEPTH);
+            else if (budget.error == EFBIG)
+                fprintf(thread_stderr, "ios_system: command substitution exceeded 4 MiB\n");
+            else if (budget.error != ECANCELED)
+                fprintf(thread_stderr, "ios_system: command substitution failed: %s\n", strerror(budget.error));
+            errno = budget.error;
         }
     }
-
-    if (!modified) {
-        free(result);
-        return (char*)input;
-    }
-
     return result;
 }
 
@@ -333,7 +370,7 @@ static char** parse_semicolons(const char* input, int* count) {
 
     int max_segments = 1;
     char* ptr = temp;
-    while ((ptr = strstrquoted(ptr, ";")) != NULL) {
+    while ((ptr = ios_find_list_operator(ptr, ";")) != NULL) {
         max_segments++;
         ptr++;
     }
@@ -352,7 +389,7 @@ static char** parse_semicolons(const char* input, int* count) {
     int segment_count = 0;
 
     while (true) {
-        char* semicolon = strstrquoted(segment_start, ";");
+        char* semicolon = ios_find_list_operator(segment_start, ";");
 
         if (semicolon != NULL) {
             *semicolon = '\0';  // Terminate segment
@@ -389,16 +426,23 @@ int ios_execute_sequential(const char* command) {
     int last_result = 0;
 
     for (int i = 0; i < count; i++) {
+        if (ios_sessionCancelRequested()) { last_result = 130; break; }
         if (segments[i] == NULL || strlen(segments[i]) == 0) continue;
 
         IOS_TRACE(@"[ios_shell_parser] Executing segment %d/%d: %s", i+1, count, segments[i]);
 
         // Note: Mutex is unlocked by ios_system.m before calling this function
         pid_t pid = ios_fork();
+        if (pid < 0) {
+            if (activeBudget) activeBudget->error = errno;
+            else fprintf(thread_stderr, "ios_system: cannot reserve pid: %s\n", strerror(errno));
+            last_result = 1;
+            break;
+        }
         last_result = ios_system(segments[i]);
         ios_waitpid(pid);
 
-        // Semicolon always continues regardless of exit code
+        if (activeBudget && activeBudget->error) break;
     }
 
     // Cleanup
@@ -428,8 +472,8 @@ static ios_cmd_node_t* parse_conditionals(const char* input) {
 
     while (true) {
         // Find next && or ||
-        char* and_pos = strstrquoted(segment_start, "&&");
-        char* or_pos = strstrquoted(segment_start, "||");
+        char* and_pos = ios_find_list_operator(segment_start, "&&");
+        char* or_pos = ios_find_list_operator(segment_start, "||");
 
         char* next_op = NULL;
         ios_shell_operator_t op_type = IOS_OP_NONE;
@@ -495,7 +539,14 @@ int ios_execute_conditional(const char* command) {
 
     int result = 0;
 
+    ios_shell_operator_t previous = IOS_OP_NONE;
     for (ios_cmd_node_t* node = nodes; node != NULL; node = node->next) {
+        if (ios_sessionCancelRequested()) { result = 130; break; }
+        // && and || have equal precedence. Skipping one operand preserves
+        // the last status, but the following operator still takes effect.
+        ios_shell_operator_t op = previous;
+        previous = node->next_op;
+        if ((op == IOS_OP_AND && result != 0) || (op == IOS_OP_OR && result == 0)) continue;
         if (node->command == NULL || strlen(node->command) == 0) continue;
 
         IOS_TRACE(@"[ios_shell_parser] Executing: %s (next_op=%d)",
@@ -503,21 +554,17 @@ int ios_execute_conditional(const char* command) {
 
         // Note: Mutex is unlocked by ios_system.m before calling this function
         pid_t pid = ios_fork();
+        if (pid < 0) {
+            if (activeBudget) activeBudget->error = errno;
+            else fprintf(thread_stderr, "ios_system: cannot reserve pid: %s\n", strerror(errno));
+            result = 1;
+            break;
+        }
         result = ios_system(node->command);
         ios_waitpid(pid);
+        if (activeBudget && activeBudget->error) break;
 
-        // Short-circuit logic
-        if (node->next != NULL) {
-            if (node->next_op == IOS_OP_AND && result != 0) {
-                // && failed, stop chain
-                IOS_TRACE(@"[ios_shell_parser] && short-circuit: command failed with %d", result);
-                break;
-            } else if (node->next_op == IOS_OP_OR && result == 0) {
-                // || succeeded, stop chain
-                IOS_TRACE(@"[ios_shell_parser] || short-circuit: command succeeded");
-                break;
-            }
-        }
+        if (ios_sessionCancelRequested()) { result = 130; break; }
     }
 
     ios_free_cmd_nodes(nodes);
@@ -530,7 +577,7 @@ void ios_check_shell_operators(const char* command,
                                 bool* has_semicolon,
                                 bool* has_and,
                                 bool* has_or) {
-    if (has_semicolon) *has_semicolon = (strstrquoted((char*)command, ";") != NULL);
-    if (has_and) *has_and = (strstrquoted((char*)command, "&&") != NULL);
-    if (has_or) *has_or = (strstrquoted((char*)command, "||") != NULL);
+    if (has_semicolon) *has_semicolon = (ios_find_list_operator(command, ";") != NULL);
+    if (has_and) *has_and = (ios_find_list_operator(command, "&&") != NULL);
+    if (has_or) *has_or = (ios_find_list_operator(command, "||") != NULL);
 }

@@ -1,5 +1,13 @@
 #import <ios_system/ios_system.h>
 #include <assert.h>
+#include <errno.h>
+#include "../ios_shell_parser.h"
+#include "../ios_session_manager.h"
+#include "../ios_buffered_pipe.h"
+
+extern int ios_fgetc(FILE *);
+extern char *ios_fgets(char *, int, FILE *);
+extern size_t ios_fread(void *, size_t, size_t, FILE *);
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -43,6 +51,80 @@ static NSString *run(NSString *command) {
     return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 }
 
+static void checkSessionLifecycle(void) {
+    static const char key;
+    int sessions, refs, afterSessions, afterRefs;
+    ios_session_get_stats(&sessions, &refs);
+    ios_session_ref_t *held = ios_session_get_or_create(&key);
+    assert(held && ios_session_delete(&key) && !ios_session_get(&key));
+    ios_session_ref_t *replacement = ios_session_get_or_create(&key);
+    sessionParameters *session = ios_session_get_params(replacement);
+    assert(session != ios_session_get_params(held));
+    ios_session_release(held);
+    ios_session_ref_t *lookup = ios_session_get(&key);
+    assert(lookup && ios_session_get_params(lookup) == session);
+    ios_session_release(lookup);
+
+    uint64_t submitted = ios_cancel_generation();
+    ios_cancel_scope_t *first = ios_session_begin_async(session, submitted);
+    assert(first && !atomic_load(&first->requested));
+    assert(ios_session_request_cancel(session) == 0);
+    ios_session_clear_cancel(session);
+    assert(!atomic_load(&session->cancel.requested));
+    ios_cancel_scope_t *next = ios_session_begin_async(session, ios_cancel_generation());
+    assert(next && !atomic_load(&next->requested));
+    ios_cancel_scope_t *late = ios_session_begin_async(session, submitted);
+    assert(late && atomic_load(&late->requested));
+    assert(atomic_load(&first->requested));
+    ios_session_end_async(session, late);
+    ios_session_end_async(session, first);
+    ios_session_end_async(session, next);
+    ios_session_release(replacement);
+    assert(ios_session_delete(&key));
+    ios_session_get_stats(&afterSessions, &afterRefs);
+    assert(sessions == afterSessions && refs == afterRefs);
+}
+
+static void checkSubstitutionLimits(void) {
+    pid_t parent = ios_currentPid();
+    NSString *command = @"echo ok";
+    for (int i = 0; i < IOS_SUBSTITUTION_MAX_DEPTH; i++)
+        command = [NSString stringWithFormat:@"echo $(%@)", command];
+    assert([run(command) isEqualToString:@"ok\n"]);
+    NSString *tooDeep = [NSString stringWithFormat:@"echo $(%@) > skipped", command];
+    assert(ios_system(tooDeep.UTF8String) == 1);
+    assert(![fm fileExistsAtPath:location(@"A/skipped")]);
+    assert(ios_currentPid() == parent);
+
+    // Reserve every usable slot, then check failure and reuse without
+    // dispatching a worker or waiting on an invalid pid.
+    for (int i = 0; i < 127; i++) assert(ios_fork() > 0);
+    pid_t last = ios_currentPid();
+    assert(ios_fork() == -1 && errno == EAGAIN);
+    assert(ios_currentPid() == last);
+    ios_storeThreadId(0);
+    assert(ios_fork() == last);
+    for (int i = 0; i < 127; i++) ios_storeThreadId(0);
+    assert(ios_currentPid() == parent);
+    assert([run(@"echo $(echo recovered)") isEqualToString:@"recovered\n"]);
+}
+
+static void checkBufferedReads(void) {
+    for (int method = 0; method < 3; method++) {
+        ios_buffered_pipe_t *pipe = ios_pipe_create_default();
+        FILE *input = ios_pipe_fdopen_read(pipe);
+        assert(input && fileno(input) < 0);
+        assert(ios_pipe_write(pipe, "abc", 3) == 3);
+        assert(ios_pipe_close_write(pipe) == 0);
+        char buf[4] = {0};
+        if (method == 0) assert(ios_fgetc(input) == 'a');
+        if (method == 1) assert(ios_fgets(buf, sizeof(buf), input) && !strcmp(buf, "abc"));
+        if (method == 2) assert(ios_fread(buf, 1, 3, input) == 3 && !strcmp(buf, "abc"));
+        fclose(input);
+        ios_pipe_destroy(pipe);
+    }
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         alarm(getenv("IOS_SHELL_STRESS") ? 120 : 30);
@@ -56,6 +138,45 @@ int main(int argc, char **argv) {
             assert([fm createDirectoryAtPath:location(dir) withIntermediateDirectories:YES attributes:nil error:NULL]);
         }
         selectSession(&A, @"A");
+        checkSessionLifecycle();
+        checkBufferedReads();
+        checkSubstitutionLimits();
+        run(@"export CAFÉ=value");
+        assert(ios_getenv("CAFÉ") && !strcmp(ios_getenv("CAFÉ"), "value"));
+        run(@"export ACCENT=\u0301value");
+        assert(ios_getenv("ACCENT") && !strcmp(ios_getenv("ACCENT"), "\u0301value"));
+        assert([run(@"echo success || echo $(touch unexpected) && echo final")
+                isEqualToString:@"success\nfinal\n"]);
+        assert([run(@"echo $(echo inner || echo $(touch unexpected))")
+                isEqualToString:@"inner\n"]);
+        assert([run(@"echo success || echo `touch unexpected`") isEqualToString:@"success\n"]);
+        assert([run(@"echo $(echo first; echo second)") isEqualToString:@"first second\n"]);
+        assert([run(@"cat absent && echo $(touch unexpected) || echo fallback")
+                isEqualToString:@"fallback\n"]);
+        assert(![fm fileExistsAtPath:location(@"A/unexpected")]);
+        NSString *large = [@"x" stringByPaddingToLength:131072 withString:@"x" startingAtIndex:0];
+        put(@"A/large", large, 0644);
+        assert([run(@"echo $(cat large)") isEqualToString:[large stringByAppendingString:@"\n"]]);
+        put(@"A/large", [large stringByPaddingToLength:5 * 1024 * 1024 withString:@"x" startingAtIndex:0], 0644);
+        FILE *diagnostic = tmpfile();
+        assert(diagnostic);
+        ios_setStreams(stdin, stdout, diagnostic);
+        assert(ios_system("echo $(cat large) > partial") != 0);
+        ios_setStreams(stdin, stdout, stderr);
+        rewind(diagnostic);
+        char line[256];
+        bool reported = false;
+        while (fgets(line, sizeof(line), diagnostic))
+            if (strstr(line, "command substitution exceeded 4 MiB")) reported = true;
+        fclose(diagnostic);
+        assert(reported && ![fm fileExistsAtPath:location(@"A/partial")]);
+        assert([run(@"echo recovered") isEqualToString:@"recovered\n"]);
+        assert([fm removeItemAtPath:location(@"A/large") error:NULL]);
+        ios_setenv("DEST", "$literal", 1);
+        ios_setenv("literal", "other", 1);
+        run(@"echo value > $DEST");
+        assert([contents(@"A/$literal") isEqualToString:@"value\n"]);
+        assert([fm removeItemAtPath:location(@"A/$literal") error:NULL]);
         ios_setenv("PATH", location(@"bin").UTF8String, 1);
         put(@"A/README", @"original\n", 0644);
         put(@"A/ls", @"#!/usr/bin/awk -f\nBEGIN {system(\"touch X\")}\n", 0644);

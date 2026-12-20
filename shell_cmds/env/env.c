@@ -135,6 +135,10 @@ env_main(int argc, char **argv)
 			}
 		}
         pid_t pid = ios_fork();
+        if (pid < 0) {
+            fprintf(thread_stderr, "env: cannot reserve pid: %s\n", strerror(errno));
+            ios_exit(1);
+        }
         int result = ios_execv(*argv, argv);
         ios_waitpid(pid);
         ios_exit(result);

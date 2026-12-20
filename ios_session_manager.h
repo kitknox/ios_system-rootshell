@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdbool.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <sys/param.h>
 
 #ifdef __cplusplus
@@ -44,13 +45,12 @@ typedef struct _sessionParameters {
     struct ios_env *environment;
     void *aliases; // retained per-session NSMutableDictionary
     // Original fields
-    bool isMainThread;
+    _Atomic(bool) isMainThread;
     char currentDir[MAXPATHLEN];
     char previousDirectory[MAXPATHLEN];
     char localMiniRoot[MAXPATHLEN];
-    pthread_t current_command_root_thread;
-    pthread_t lastThreadId;
-    pthread_t mainThreadId;
+    _Atomic(pthread_t) current_command_root_thread;
+    _Atomic(pthread_t) mainThreadId;
     FILE* stdin;
     FILE* stdout;
     FILE* stderr;
@@ -65,6 +65,7 @@ typedef struct _sessionParameters {
     bool activePager;
 
     // Cooperative cancellation
+    uint64_t last_cancel;           // Protected by cancel_lock
     ios_cancel_scope_t cancel;       // Session wakeup and list of active async commands
 
     // New thread-safety fields
@@ -216,7 +217,8 @@ void ios_session_cleanup_params(sessionParameters* sp);
  * @return 0 on success, -1 on error
  */
 int ios_session_request_cancel(sessionParameters* session);
-ios_cancel_scope_t *ios_session_begin_async(sessionParameters *session);
+uint64_t ios_cancel_generation(void);
+ios_cancel_scope_t *ios_session_begin_async(sessionParameters *session, uint64_t submitted);
 void ios_session_end_async(sessionParameters *session, ios_cancel_scope_t *scope);
 
 /**
