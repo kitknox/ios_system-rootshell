@@ -1572,11 +1572,20 @@ Cell *ifstat(Node **a, int n)	/* if (a[0]) a[1]; else a[2] */
 	return(x);
 }
 
+static void check_cancel(void)
+{
+    if (ios_sessionCancelRequested()) {
+        errorflag = 130;
+        longjmp(env, 1);
+    }
+}
+
 Cell *whilestat(Node **a, int n)	/* while (a[0]) a[1] */
 {
 	Cell *x;
 
 	for (;;) {
+        check_cancel();
 		x = execute(a[0]);
 		if (!istrue(x))
 			return(x);
@@ -1597,6 +1606,7 @@ Cell *dostat(Node **a, int n)	/* do a[0]; while(a[1]) */
 	Cell *x;
 
 	for (;;) {
+        check_cancel();
 		x = execute(a[0]);
 		if (isbreak(x))
 			return True;
@@ -1617,6 +1627,7 @@ Cell *forstat(Node **a, int n)	/* for (a[0]; a[1]; a[2]) a[3] */
 	x = execute(a[0]);
 	tempfree(x);
 	for (;;) {
+        check_cancel();
 		if (a[1]!=NULL) {
 			x = execute(a[1]);
 			if (!istrue(x)) return(x);
@@ -1686,6 +1697,7 @@ Cell *instat(Node **a, int n)	/* for (a[0] in a[1]) a[2] */
 			snap->keys[snap->nkeys++] = tostring(cp->nval);
 	x = True;
 	for (i = 0; i < snap->nkeys; i++) {
+        check_cancel();
 		/* Skip elements deleted since the loop began. */
 		if (!isarr(arrayp) || lookup(snap->keys[i], (Array *) arrayp->sval) == NULL)
 			continue;

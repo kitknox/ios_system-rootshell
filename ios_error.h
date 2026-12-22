@@ -24,6 +24,7 @@ extern "C" {
 #include <sys/signal.h>
 #include <poll.h>
 #include <locale.h>
+#include <wchar.h>
 
 // Bundled commands share the ios_system getopt implementation. Resolve its
 // parser state through per-thread accessors after the SDK declarations above.
@@ -76,6 +77,12 @@ char **ios_optarg_ptr(void);
   #define nanosleep ios_nanosleep
   #define fwrite ios_fwrite
   #define fread ios_fread
+  #undef getc
+  #define getc ios_fgetc
+  #define getline ios_getline
+  #define getdelim ios_getdelim
+  #define fgetln ios_fgetln
+  #define fgetwln ios_fgetwln
   #define fgetc ios_fgetc
   #define fgets ios_fgets
   #define puts ios_puts
@@ -98,7 +105,7 @@ extern __thread FILE* thread_stderr;
 #define _kill ios_killpid
 #define killpg ios_killpid
 #define popen ios_popen
-#define pclose fclose
+#define pclose ios_pclose
 #define system ios_system
 #define execv ios_execv
 #define execvp ios_execv
@@ -185,6 +192,17 @@ extern int ios_storeInteractive(void);
 extern const char* ios_expandtilde(const char *login);
 extern void ios_activateChildStreams(FILE** old_stdin, FILE** old_stdout,  FILE ** old_stderr);
 extern const char* ios_getBookmarkedVersion(const char* p);
+
+ssize_t ios_getdelim(char **line, size_t *capacity, int delimiter, FILE *stream);
+ssize_t ios_getline(char **line, size_t *capacity, FILE *stream);
+char *ios_fgetln(FILE *stream, size_t *length);
+wchar_t *ios_fgetwln(FILE *stream, size_t *length);
+
+extern int ios_pclose(FILE *stream);
+
+/* Yield cwd only around waits that perform no relative filesystem I/O. */
+bool ios_command_suspend_cwd(void);
+int ios_command_resume_cwd(void);
 
 #ifdef __cplusplus
 }

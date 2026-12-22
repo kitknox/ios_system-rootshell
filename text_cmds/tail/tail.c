@@ -80,6 +80,7 @@ close_follow_files(void *arg)
 	for (int i = 0; i < no_files; ++i) {
 		close_file(files[i].fp);
 		free(files[i].file_name);
+        free(files[i].file_path);
 	}
 	free(files);
 }
@@ -227,7 +228,17 @@ tail_main(int argc, char *argv[])
 			if (! file->file_name)
 				errx(1, "Couldn't malloc space for file name.");
 			strncpy(file->file_name, tail_fname, strlen(tail_fname)+1);
-			file->fp = argc ? fopen(file->file_name, "r") : thread_stdin;
+            if (argc) {
+                char directory[PATH_MAX];
+                if (file->file_name[0] == '/') file->file_path = strdup(file->file_name);
+                else {
+                    if (!getcwd(directory, sizeof(directory))) err(1, "getcwd");
+                    if (asprintf(&file->file_path, "%s/%s", directory, file->file_name) < 0)
+                        file->file_path = NULL;
+                }
+                if (!file->file_path) err(1, "malloc");
+            }
+            file->fp = argc ? fopen(file->file_path, "r") : thread_stdin;
 			if (file->fp == NULL ||
 			    fstat(fileno(file->fp), &file->st)) {
 				ierr();

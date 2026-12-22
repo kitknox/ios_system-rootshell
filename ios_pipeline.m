@@ -36,6 +36,7 @@ struct _ios_pipeline_stage {
     _Atomic(ios_pipeline_stage_status_t) status;  // Current status
     _Atomic(int) exit_code;                 // Exit code when completed
     void* session;                          // Session context
+    bool merge_stderr;
     bool stdin_is_external;                 // true if provided by caller, don't close
     bool stdout_is_external;                // true if provided by caller, don't close
     bool stderr_is_external;                // true if provided by caller, don't close
@@ -45,7 +46,6 @@ struct _ios_pipeline_stage {
 struct _ios_pipeline {
     ios_pipeline_stage_t stages[MAX_PIPELINE_STAGES];
     int num_stages;
-    bool share_stderr;
 
     // Synchronization
     pthread_mutex_t mutex;
@@ -137,9 +137,9 @@ static void* pipeline_stage_thread(void* arg) {
 }
 
 // Keep quotes in each stage for the subsequent ios_system call.
-static int parse_pipeline(const char *command, char **stages, int limit, bool *share_stderr) {
+static int parse_pipeline(const char *command, char **stages, int limit, bool *merge_stderr) {
     int count = 0;
-    *share_stderr = false;
+    memset(merge_stderr, 0, limit * sizeof(*merge_stderr));
     const char *start = command;
     const char *p = command;
     char quote = 0;
@@ -148,11 +148,11 @@ static int parse_pipeline(const char *command, char **stages, int limit, bool *s
         if (*p) {
             if (!ios_shell_step(&p, &quote, NULL)) continue;
             if (*end == '&' && *p == '|') {
-                *share_stderr = true;
+                if (count < limit) merge_stderr[count] = true;
                 p++;
             } else if (*end == '|') {
                 if (*p == '&') {
-                    *share_stderr = true;
+                    if (count < limit) merge_stderr[count] = true;
                     p++;
                 }
             } else continue;
@@ -206,8 +206,9 @@ ios_pipeline_t* ios_pipeline_execute(const char* command, const ios_pipeline_opt
 
     // Parse pipeline into stages
     char* stage_commands[MAX_PIPELINE_STAGES];
+    bool merge_stderr[MAX_PIPELINE_STAGES] = {0};
     pipeline->num_stages = parse_pipeline(command, stage_commands, MAX_PIPELINE_STAGES,
-                                          &pipeline->share_stderr);
+                                          merge_stderr);
 
     if (pipeline->num_stages <= 0) {
         if (errno == E2BIG)
@@ -223,6 +224,7 @@ ios_pipeline_t* ios_pipeline_execute(const char* command, const ios_pipeline_opt
     for (int i = 0; i < pipeline->num_stages; i++) {
         ios_pipeline_stage_t *stage = &pipeline->stages[i];
         stage->command = stage_commands[i];
+        stage->merge_stderr = merge_stderr[i] || options->share_stderr;
         stage->session = options->session;
         atomic_init(&stage->status, IOS_STAGE_PENDING);
         atomic_init(&stage->exit_code, 0);
@@ -264,21 +266,10 @@ ios_pipeline_t* ios_pipeline_execute(const char* command, const ios_pipeline_opt
             stage->stdout_is_external = false;  // We created this, we close it
         }
 
-        // Set up stderr
-        if (pipeline->share_stderr || i == pipeline->num_stages - 1) {
-            // Share stderr with stdout, or use provided error stream for last stage
-            if (i == pipeline->num_stages - 1 && options->error) {
-                stage->stderr_stream = options->error;
-                stage->stderr_is_external = true;  // Provided by caller, don't close
-            } else {
-                stage->stderr_stream = stage->stdout_stream;
-                stage->stderr_is_external = true;  // stdout owns this shared stream
-            }
-        } else {
-            // Each stage gets its own stderr (TODO: could be optimized)
-            stage->stderr_stream = options->error ? options->error : stderr;
-            stage->stderr_is_external = (options->error != NULL);  // External if provided
-        }
+        stage->stderr_stream = stage->merge_stderr && i < pipeline->num_stages - 1
+            ? stage->stdout_stream : (options->error ?: stderr);
+        stage->stderr_is_external = true;
+
     }
 
     // Launch all stages in parallel

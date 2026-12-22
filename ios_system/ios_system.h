@@ -109,3 +109,5 @@ extern int webAssemblyCommandOrder(void);
 // resolve as a submodule.
 #include "ios_async.h"
 #include "ios_pid_allocator.h"
+
+extern int ios_pclose(FILE *stream);

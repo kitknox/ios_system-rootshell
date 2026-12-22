@@ -551,11 +551,19 @@ static void cancellationTests(void) {
     assert(ios_command_get_status(cmd) == IOS_CMD_TIMEOUT);
     assert(ios_command_wait(cmd) == -1);
     fclose(opts.output);
-    // Reuse the session before the old worker is allowed to notice its
-    // cancellation. Both its flag and the original poll fd must stay set.
-    expect(@"echo overlapping", @"overlapping\n");
+    // Queue a replacement while the timed-out worker still owns cwd. It must
+    // wait for cleanup, preserving both the old cancellation flag and poll fd.
+    ios_async_options_t nextOptions = ios_async_default_options();
+    nextOptions.session = (void *)&A;
+    nextOptions.output = tmpfile(); assert(nextOptions.output);
+    ios_command_t *next = ios_system_async("echo overlapping", &nextOptions); assert(next);
+    usleep(100000); assert(!ios_command_try_wait(next, NULL));
     dispatch_semaphore_signal(resumeWorker);
     assert(dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
+    assert(ios_command_wait(next) == 0); ios_command_release(next);
+    rewind(nextOptions.output);
+    char line[32]; assert(fgets(line, sizeof(line), nextOptions.output));
+    assert(strcmp(line, "overlapping\n") == 0); fclose(nextOptions.output);
     assert(ios_command_wait(cmd) == -1);
     ios_command_release(cmd);
     opts.output = opts.error = NULL;

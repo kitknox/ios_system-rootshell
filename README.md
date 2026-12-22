@@ -124,7 +124,7 @@ The simplest way to integrate `ios_system` into your app is to just replace all 
 - `NSString* getoptString(NSString* command)` returns a string containing all accepted flags for a given command ("dfiPRrvW" for "rm", for example). Letters are followed by ":" if the flag cannot be combined with others. 
 - `NSString* operatesOn(NSString* command)` tells you what this command expects as arguments, so you can auto-complete accordingly. Return values are "file", "directory" or "no". For example, "cd" returns "directory". 
 - `int ios_setMiniRoot(NSString* mRoot)` sets a navigation root and returns 1 on success or 0 on failure. The shell checks directory changes, redirections and the open/fopen wrappers used by ported commands against resolved path components. Bookmarked directories are additional allowed roots. This is a convenience feature. It cannot confine untrusted commands. Direct system calls, other filesystem APIs, linked libraries and concurrent path changes can bypass these checks. Use OS isolation when access limits must be enforced.
-- `FILE* ios_popen(const char* inputCmd, const char* type)` opens a pipe between the current command and `inputCmd`. (drop-in replacement for `popen`). 
+- `FILE* ios_popen(const char* inputCmd, const char* type)` starts a command concurrently and returns a descriptor-backed pipe. Close it with `ios_pclose`, which closes the stream, joins the child, and returns its wait status. `ios_error.h` maps `pclose` to this function.
 
 ### More advance control: 
 
@@ -196,3 +196,24 @@ To add a command:
 - pdftex, luatex and all TeX-based programs: <a href="https://www.gnu.org/licenses/gpl.html">GNU General Public License</a>.
 
 Using BSD versions has consequences on the flags and how they work. For example, there are two versions of `sed`, the BSD version and the GNU version. They have roughly the same behaviour, but differ on `-i` (in place): the GNU version overwrites the file if you don't provide an extension, the BSD version won't work unless you provide the extension to use on the backup file (and will backup the input file with that extension). 
+
+Native commands share a process-wide working directory. Dispatchers reserve it
+while parsing and workers hold it while executing code that can use relative
+paths. Descriptor waits and the bundled line-reading functions yield ownership
+and reacquire it before returning to command code. This allows another session
+to execute while a native command waits for input or while `tail -f` follows a
+file. `tail -F` retains the absolute path selected at launch across rotations.
+
+CPU-bound native code and blocking calls that bypass these wrappers continue
+to serialize commands in different sessions. Custom runtimes should use the
+I/O and cancellation APIs in `ios_error.h`. The framework does not provide a
+separate operating-system process or working directory for each session.
+
+Asynchronous cancellation of an actively executing command waits for worker
+cleanup. A descriptor-backed worker parked waiting to reacquire cwd can
+acknowledge exit code 130 early. Further commands in that session wait for the
+old cleanup before starting, including after a timeout, so relative paths and
+cleanup cannot race a replacement command. Private stream copies and session
+references stay alive until cleanup, and the completion callback runs afterward.
+Keep callback data alive until that callback. Custom streams and buffered input
+remain borrowed, so cancellation of those commands waits for worker cleanup.

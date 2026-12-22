@@ -470,9 +470,10 @@ typedef struct _functionParameters {
     pid_t pid;                                    // Thread-local pid for this command
 } functionParameters;
 
-// Native tools resolve relative paths against one process-wide cwd. Hold
-// ownership from before parsing (globs, redirects) through worker cleanup.
-// Stages in the same session must be able to run together to drain pipes.
+// Native relative filesystem operations require session ownership of cwd.
+// Dispatchers hold it during parsing and reserve it for workers before launch.
+// Workers may yield during descriptor waits, then reacquire before executing
+// command code. Stages of one session can run together to drain their pipes.
 // Never wait for another session while holding ios_system_mutex or pid_mtx.
 static pthread_mutex_t cwdMutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cwdAvailable = PTHREAD_COND_INITIALIZER;
@@ -480,22 +481,37 @@ static sessionParameters *cwdOwner;
 static unsigned cwdUsers;
 static int savedCwd = -1;
 static NSString *savedCwdPath;
+static __thread bool commandCwdHeld;
+static __thread bool resumingCwd;
+static __thread int suspendedCwdFD = -1;
+typedef struct cwd_dispatch_scope {
+    bool held;
+    void *waiter;
+    struct cwd_dispatch_scope *previous;
+} cwd_dispatch_scope;
+static __thread cwd_dispatch_scope *cwdDispatch;
+
 
 extern bool ios_async_should_stop(void);
+extern void ios_async_observe_cancellation(ios_cancel_scope_t *scope);
 extern int ios_async_begin_dispatch(sessionParameters *session);
 
 static int acquireCwd(void) {
     pthread_mutex_lock(&cwdMutex);
-    while (cwdOwner && cwdOwner != currentSession) {
-        if (is_command_thread || ios_async_should_stop()) {
+    bool newDispatch = !resumingCwd && !ios_current_cancel;
+    while ((newDispatch && atomic_load(&currentSession->deferred_cleanups)) ||
+           (cwdOwner && cwdOwner != currentSession)) {
+        if (resumingCwd) ios_async_observe_cancellation(ios_current_cancel);
+        bool conflictingWorker = is_command_thread && commandCwdHeld && !resumingCwd;
+        if (conflictingWorker || (!resumingCwd && ios_async_should_stop())) {
             pthread_mutex_unlock(&cwdMutex);
-            return is_command_thread ? EBUSY : ECANCELED;
+            return conflictingWorker ? EBUSY : ECANCELED;
         }
         // An async kill can arrive before this command has a worker.
         const struct timespec interval = {0, 50000000};
         pthread_cond_timedwait_relative_np(&cwdAvailable, &cwdMutex, &interval);
     }
-    if (ios_async_should_stop()) {
+    if (!resumingCwd && ios_async_should_stop()) {
         pthread_mutex_unlock(&cwdMutex);
         return ECANCELED;
     }
@@ -506,8 +522,10 @@ static int acquireCwd(void) {
         savedCwd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         // A sandbox may allow getcwd but deny opening the launch directory.
         if (savedCwd < 0) savedCwdPath = NSFileManager.defaultManager.currentDirectoryPath;
-        if ((savedCwd < 0 && !savedCwdPath) ||
-            ![NSFileManager.defaultManager changeCurrentDirectoryPath:directory]) {
+        bool changed = (savedCwd >= 0 || savedCwdPath) &&
+            (suspendedCwdFD >= 0 ? fchdir(suspendedCwdFD) == 0 :
+             [NSFileManager.defaultManager changeCurrentDirectoryPath:directory]);
+        if (!changed) {
             int error = errno ?: EACCES;
             if (savedCwd >= 0) close(savedCwd);
             savedCwd = -1;
@@ -546,6 +564,84 @@ static void releaseCwd(void *unused) {
     pthread_mutex_unlock(&cwdMutex);
 }
 
+static void releaseDispatchCwd(void *arg) {
+    cwd_dispatch_scope *scope = arg;
+    if (scope->held) {
+        scope->held = false;
+        releaseCwd(NULL);
+    }
+}
+
+// Only commands that have no relative filesystem operations during their
+// wait may yield ownership. Every successful suspend must be resumed.
+bool ios_command_suspend_cwd(void) {
+    if (!commandCwdHeld || (cwdDispatch && cwdDispatch->held)) return false;
+    // Pin the directory itself so a rename while waiting cannot redirect
+    // subsequent relative operations or error cleanup into another session.
+    suspendedCwdFD = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (suspendedCwdFD < 0) return false;
+    commandCwdHeld = false;
+    releaseCwd(NULL);
+    return true;
+}
+
+int ios_command_resume_cwd(void) {
+    resumingCwd = true;
+    int error = acquireCwd();
+    resumingCwd = false;
+    if (suspendedCwdFD >= 0) close(suspendedCwdFD);
+    suspendedCwdFD = -1;
+    if (!error) commandCwdHeld = true;
+    return error;
+}
+
+// Recursive parsers can have several dispatcher reservations on one thread.
+// Park every reservation owned by this call stack for a nested operation.
+typedef struct cwd_wait_scope {
+    int directory;
+    bool worker;
+} cwd_wait_scope;
+
+static void beginCwdWait(cwd_wait_scope *wait) {
+    wait->directory = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    wait->worker = false;
+    if (wait->directory < 0) return;
+    for (cwd_dispatch_scope *scope = cwdDispatch; scope; scope = scope->previous) {
+        if (!scope->held) continue;
+        scope->waiter = wait;
+        releaseDispatchCwd(scope);
+    }
+    if (commandCwdHeld) {
+        wait->worker = true;
+        commandCwdHeld = false;
+        releaseCwd(NULL);
+    }
+}
+
+static int endCwdWait(cwd_wait_scope *wait) {
+    if (wait->directory < 0) return 0;
+    int previousFD = suspendedCwdFD;
+    bool previousResume = resumingCwd;
+    suspendedCwdFD = wait->directory;
+    resumingCwd = true;
+    int error = 0;
+    // Reacquire before any caller code or relative-path cleanup runs.
+    for (cwd_dispatch_scope *scope = cwdDispatch; scope; scope = scope->previous) {
+        if (scope->waiter != wait) continue;
+        if (!error) error = acquireCwd();
+        scope->held = !error;
+        scope->waiter = NULL;
+    }
+    if (wait->worker && !error) {
+        error = acquireCwd();
+        commandCwdHeld = !error;
+    }
+    suspendedCwdFD = previousFD;
+    resumingCwd = previousResume;
+    close(wait->directory);
+    return error;
+}
+
 extern void ios_releaseBackgroundThread(pthread_t thread);
 extern void ios_setCurrentPid(pid_t pid);
 extern void startedPreparingWebAssemblyCommand(void);
@@ -580,11 +676,15 @@ static void releaseCommandResources(functionParameters *p) {
     if (p->reservedSlot) atomic_store(p->reservedSlot, false);
 }
 
+static void closePopenChildren(void);
+
 static void cleanup_function(void* parameters) {
     // This function is called when pthread_exit() or ios_kill() is called
     pthread_t current_thread = pthread_self();
     functionParameters *p = (functionParameters *) parameters;
     IOS_TRACE(@"[cleanup_function] ENTRY: parameters=%p", parameters);
+    if (suspendedCwdFD >= 0) ios_command_resume_cwd();
+    closePopenChildren();
     bool backgroundCommand = p->backgroundCommand;
     char* commandName = p->argv[0];
     char currentSessionCommandName[NAME_MAX] = "";
@@ -713,7 +813,8 @@ static void cleanup_function(void* parameters) {
     cleanupCommandLocale();
 
     IOS_TRACE(@"returning from cleanup_function, session: %p\n", currentSession->context);
-    releaseCwd(NULL);
+    if (commandCwdHeld) releaseCwd(NULL);
+    commandCwdHeld = false;
 }
 
 static void* run_function(void* parameters) {
@@ -721,6 +822,7 @@ static void* run_function(void* parameters) {
 
     // Set thread-local pid from parameters (passed from calling thread)
     ios_setCurrentPid(p->pid);
+    commandCwdHeld = true;
 
     IOS_TRACE(@"Storing thread_id: %x pid: %d isPipeOut: %x isPipeErr: %x stdin %d stdout %d stderr %d command= %s\n", pthread_self(), ios_currentPid(), p->isPipeOut, p->isPipeErr,
           (p->stdin == nil) ? -1 : fileno(p->stdin),
@@ -1402,39 +1504,141 @@ static __thread FILE* child_stdin = NULL;
 static __thread FILE* child_stdout = NULL;
 static __thread FILE* child_stderr = NULL;
 
+typedef struct popen_job {
+    FILE *caller, *child, *input, *output, *error;
+    char *command;
+    ios_session_ref_t *session;
+    ios_env_t *environment;
+    ios_cancel_scope_t *cancel;
+    pthread_t thread, owner;
+    struct popen_job *next;
+} popen_job;
+static pthread_mutex_t popenMutex = PTHREAD_MUTEX_INITIALIZER;
+static popen_job *popenJobs;
+
+static void *runPopen(void *arg) {
+    popen_job *job = arg;
+    @autoreleasepool {
+        currentSessionRef = job->session;
+        currentSession = ios_session_get_params(currentSessionRef);
+        ios_current_cancel = job->cancel;
+        is_command_thread = true;
+        thread_stdin = job->input;
+        thread_stdout = job->output;
+        thread_stderr = job->error;
+        sigset_t blocked;
+        sigemptyset(&blocked);
+        sigaddset(&blocked, SIGPIPE);
+        pthread_sigmask(SIG_BLOCK, &blocked, NULL);
+        releaseCwd(NULL);
+        resumingCwd = true;
+        int status = 1;
+        if (ios_env_use(job->environment) == 0)
+            status = ios_run_synchronously(job->command);
+        job->environment = NULL;
+        fclose(job->child);
+        ios_env_cleanup_thread();
+        ios_cancel_release(ios_current_cancel);
+        ios_current_cancel = NULL;
+        ios_releaseCurrentSession();
+        return (void *)(intptr_t)status;
+    }
+}
+
+// Returns a wait status, matching pclose. An unregistered stream is closed
+// normally for compatibility with callers that historically used fclose.
+int ios_pclose(FILE *stream) {
+    pthread_mutex_lock(&popenMutex);
+    popen_job **link = &popenJobs;
+    while (*link && (*link)->caller != stream) link = &(*link)->next;
+    popen_job *job = *link;
+    if (job) *link = job->next;
+    pthread_mutex_unlock(&popenMutex);
+    if (!job) return fclose(stream);
+    cwd_wait_scope wait;
+    beginCwdWait(&wait);
+    int closed = fclose(stream);
+    int savedError = errno;
+    void *status = NULL;
+    int joined = pthread_join(job->thread, &status);
+    int resumed = endCwdWait(&wait);
+    if (resumed && !joined) joined = resumed;
+    free(job->command);
+    free(job);
+    if (closed || joined) { errno = joined ?: savedError; return -1; }
+    return ((int)(intptr_t)status & 255) << 8;
+}
+
+static void closePopenChildren(void) {
+    for (;;) {
+        FILE *stream = NULL;
+        pthread_mutex_lock(&popenMutex);
+        for (popen_job *job = popenJobs; job; job = job->next) {
+            if (pthread_equal(job->owner, pthread_self())) { stream = job->caller; break; }
+        }
+        pthread_mutex_unlock(&popenMutex);
+        if (!stream) break;
+        ios_pclose(stream);
+    }
+}
+
 FILE* ios_popen(const char* inputCmd, const char* type) {
-    if (!inputCmd || !type || (*type != 'w' && *type != 'r')) {
+    if (!inputCmd || !type || (strcmp(type, "w") && strcmp(type, "r"))) {
         errno = EINVAL;
         return NULL;
     }
     while (*inputCmd == ' ') inputCmd++;
-    ios_buffered_pipe_t *pipe = ios_pipe_create_default();
-    if (!pipe) return NULL;
-
-    // Each FILE owns one reference. Drop the creator's reference once, even
-    // if opening the second endpoint or starting the child fails.
-    FILE *reader = ios_pipe_fdopen_read(pipe);
-    FILE *writer = ios_pipe_fdopen_write(pipe);
-    ios_pipe_destroy(pipe);
-    if (!reader || !writer) {
-        if (reader) fclose(reader);
-        if (writer) fclose(writer);
-        return NULL;
+    if (!currentSession) ios_switchSession(default_session_id);
+    // Preserve the existing immediate failure for a missing bare command.
+    if (!strpbrk(inputCmd, " \t\\'\";|&<>=$`") && !ios_executable(inputCmd)) {
+        NSString *name = @(inputCmd);
+        if (!ios_resolve_command(name, @(ios_getenv("PATH") ?: ""), commandList)) {
+            errno = ENOENT;
+            return NULL;
+        }
     }
-    FILE **child = *type == 'r' ? &child_stdout : &child_stdin;
-    FILE *caller = *type == 'r' ? reader : writer;
-    *child = *type == 'r' ? writer : reader;
-    int result = ios_system(inputCmd);
-    // Dispatch clears the slot when it takes ownership.
-    if (*child) {
-        fclose(*child);
-        *child = NULL;
-    }
-    if (result) {
-        fclose(caller);
-        return NULL;
-    }
-    return caller;
+    popen_job *job = calloc(1, sizeof(*job));
+    if (!job) return NULL;
+    job->owner = pthread_self();
+    job->command = strdup(inputCmd);
+    job->session = ios_session_get(currentSession->context);
+    job->environment = ios_env_snapshot();
+    job->cancel = ios_cancel_capture();
+    int fds[2] = {-1, -1};
+    int error = 0;
+    if (!job->command || !job->session || !job->environment) { error = ENOMEM; goto fail; }
+    if (pipe(fds) < 0 || fcntl(fds[1], F_SETNOSIGPIPE, 1) < 0) { error = errno; goto fail; }
+    job->caller = fdopen(fds[*type == 'r' ? 0 : 1], type);
+    if (!job->caller) { error = errno; goto fail; }
+    fds[*type == 'r' ? 0 : 1] = -1;
+    job->child = fdopen(fds[*type == 'r' ? 1 : 0], *type == 'r' ? "w" : "r");
+    if (!job->child) { error = errno; goto fail; }
+    fds[*type == 'r' ? 1 : 0] = -1;
+    job->input = *type == 'r' ? (thread_stdin ?: currentSession->stdin) : job->child;
+    job->output = *type == 'w' ? (thread_stdout ?: currentSession->stdout) : job->child;
+    job->error = thread_stderr ?: currentSession->stderr;
+    // Hold cwd and session ownership before publishing the worker.
+    error = acquireCwd();
+    if (error) goto fail;
+    error = pthread_create(&job->thread, NULL, runPopen, job);
+    if (error) { releaseCwd(NULL); goto fail; }
+    pthread_mutex_lock(&popenMutex);
+    job->next = popenJobs;
+    popenJobs = job;
+    pthread_mutex_unlock(&popenMutex);
+    return job->caller;
+fail:
+    if (fds[0] >= 0) close(fds[0]);
+    if (fds[1] >= 0) close(fds[1]);
+    if (job->caller) fclose(job->caller);
+    if (job->child) fclose(job->child);
+    ios_session_release(job->session);
+    ios_env_release(job->environment);
+    ios_cancel_release(job->cancel);
+    free(job->command);
+    free(job);
+    errno = error;
+    return NULL;
 }
 
 char *strstrquoted(char *text, char *token) {
@@ -1799,9 +2003,7 @@ int sh_main(int argc, char** argv) {
         return 0;
     }
     // Did we redirect output? (most of the time, yes)
-    if ((fileno(currentSession->stdout) == fileno(thread_stdout)) ||
-        (fileno(currentSession->stderr) == fileno(thread_stderr)) ||
-        (fileno(currentSession->stdout) == fileno(thread_stderr))) {
+    if (ios_isatty(fileno(thread_stdout)) || ios_isatty(fileno(thread_stderr))) {
         IOS_TRACE(@"prevent termination in cleanup_function");
         argv[0][0] = 'h'; // prevent termination in cleanup_function
     }
@@ -2144,20 +2346,18 @@ void ios_releaseCurrentSession(void) {
 }
 
 int ios_isatty(int fd) {
-    if (currentSession == NULL) return 0;
-    // 2 possibilities: 0, 1, 2 (classical) or fileno(thread_stdout)
-    if (thread_stdin != NULL) {
-        if ((fd == STDIN_FILENO) || (fd == fileno(currentSession->stdin)) || (fd == fileno(thread_stdin)))
-            return (fileno(thread_stdin) == fileno(currentSession->stdin));
-    }
-    if (thread_stdout != NULL) {
-        if ((fd == STDOUT_FILENO) || (fd == fileno(currentSession->stdout)) || (fd == fileno(thread_stdout))) {
-            return (fileno(thread_stdout) == fileno(currentSession->stdout));
-        }
-    }
-    if (thread_stderr != NULL) {
-        if ((fd == STDERR_FILENO) || (fd == fileno(currentSession->stderr)) || (fd == fileno(thread_stderr)))
-            return (fileno(thread_stderr) == fileno(currentSession->stderr));
+    if (!currentSession) return 0;
+    FILE *active[] = { thread_stdin, thread_stdout, thread_stderr };
+    for (int i = 0; i < 3; i++) {
+        if (!active[i]) continue;
+        int actual = fileno(active[i]);
+        if (fd != i && fd != actual && fd != atomic_load(&currentSession->streams[i].fd)) continue;
+        struct stat info;
+        // Descriptor copies preserve terminal identity without dereferencing
+        // caller-owned FILEs after an acknowledged cancellation.
+        return atomic_load(&currentSession->streams[i].valid) && fstat(actual, &info) == 0 &&
+            info.st_dev == atomic_load(&currentSession->streams[i].device) &&
+            info.st_ino == atomic_load(&currentSession->streams[i].inode);
     }
     return 0;
 }
@@ -2169,10 +2369,8 @@ static int ios_is_terminal_fd(int fd) {
     if (thread_stdin != NULL && fd == fileno(thread_stdin)) return 1;
     if (thread_stdout != NULL && fd == fileno(thread_stdout)) return 1;
     if (thread_stderr != NULL && fd == fileno(thread_stderr)) return 1;
-    if (currentSession->stdin != NULL && fd == fileno(currentSession->stdin)) return 1;
-    if (currentSession->stdout != NULL && fd == fileno(currentSession->stdout)) return 1;
-    if (currentSession->stderr != NULL && fd == fileno(currentSession->stderr)) return 1;
-    if (currentSession->tty != NULL && fd == fileno(currentSession->tty)) return 1;
+    for (int i = 0; i < 3; i++) if (fd == atomic_load(&currentSession->streams[i].fd)) return 1;
+    if (fd == atomic_load(&currentSession->tty_fd)) return 1;
     return 0;
 }
 
@@ -2201,6 +2399,9 @@ void ios_setStreams(FILE* _stdin, FILE* _stdout, FILE* _stderr) {
     currentSession->stdin = _stdin;
     currentSession->stdout = _stdout;
     currentSession->stderr = _stderr;
+    ios_session_record_stream(currentSession, 0, _stdin);
+    ios_session_record_stream(currentSession, 1, _stdout);
+    ios_session_record_stream(currentSession, 2, _stderr);
     // Also set thread-local streams so ios_system() can read them when setting up params
     thread_stdin = _stdin;
     thread_stdout = _stdout;
@@ -2218,26 +2419,32 @@ void ios_setChildStreams(FILE* _stdin, FILE* _stdout, FILE* _stderr) {
 void ios_settty(FILE* _tty) {
     if (currentSession == NULL) return;
     currentSession->tty = _tty;
+    atomic_store(&currentSession->tty_fd, _tty ? fileno(_tty) : -1);
 }
 
 int ios_gettty(void) {
     if (currentSession == NULL) return -1;
-    if (currentSession->tty == NULL) return -1;
-    return fileno(currentSession->tty);
+    if (ios_sessionCancelRequested()) return -1;
+    if (is_command_thread && thread_stdin &&
+        atomic_load(&currentSession->tty_fd) == atomic_load(&currentSession->streams[0].fd) &&
+        ios_isatty(fileno(thread_stdin)))
+        return fileno(thread_stdin);
+    return atomic_load(&currentSession->tty_fd);
 }
 
 int ios_getstdin(void) {
     if (currentSession == NULL) return -1;
-    if (currentSession->stdin == NULL) return -1;
-    return fileno(currentSession->stdin);
+    if (ios_sessionCancelRequested()) return -1;
+    // xargs -o needs the terminal input, even when its own stdin is a pipe.
+    return atomic_load(&currentSession->streams[0].fd);
 }
 
 // Allows commands that are not usually tty-based to get the tty (for password input in ssh/scp/sftp):
 int ios_opentty(void) {
     if (currentSession == nil) { return -1; }
-    if (currentSession->tty == NULL) return -1;
-    currentSession->activePager = true;
-    return fileno(currentSession->tty);
+    int fd = ios_gettty();
+    if (fd >= 0) currentSession->activePager = true;
+    return fd;
 }
 
 void ios_closetty(void) {
@@ -2524,6 +2731,83 @@ static bool dispatchCancelled(void) {
     return ios_sessionCancelRequested() || ios_async_should_stop();
 }
 
+// Consume redirects in source order and compact only the remaining argv text.
+// Keep quoting intact for the argument parser and filename expansion.
+static int applyRedirections(char *command, functionParameters *p) {
+    char *out = command;
+    const char *cursor = command;
+    char quote = 0;
+    while (*cursor) {
+        const char *start = cursor;
+        char previousQuote = quote;
+        bool plain = ios_shell_step(&cursor, &quote, NULL);
+        if (!plain) {
+            while (start < cursor) *out++ = *start++;
+            continue;
+        }
+        const char *op = start;
+        int target = -1;
+        bool both = false;
+        if ((*op >= '0' && *op <= '9') &&
+            (op == command || op[-1] == ' ' || op[-1] == '\t') &&
+            (op[1] == '>' || op[1] == '<')) {
+            target = *op++ - '0';
+        } else if (*op == '&' && op[1] == '>') {
+            both = true;
+            op++;
+        }
+        if (*op != '<' && *op != '>') { *out++ = *start; continue; }
+        // Preserve the historical pip requirement specifier after --.
+        if (op[1] == '=' && strstr(command, " -- ") && strstr(command, " -- ") < op) {
+            *out++ = *start;
+            cursor = start + 1;
+            continue;
+        }
+        bool input = *op == '<';
+        if (target < 0) target = input ? 0 : 1;
+        if (target > 2 || (both && input)) { errno = EINVAL; return -1; }
+        bool append = !input && op[1] == '>';
+        cursor = op + (append ? 2 : 1);
+        FILE **slots[] = { &p->stdin, &p->stdout, &p->stderr };
+        bool duplicate = *cursor == '&' && !both;
+        if (duplicate) cursor++;
+        while (*cursor == ' ' || *cursor == '\t') cursor++;
+        const char *name = cursor;
+        char filenameQuote = 0;
+        while (*cursor) {
+            const char *next = cursor;
+            if (ios_shell_step(&next, &filenameQuote, NULL) &&
+                strchr(" \t<>&", *cursor)) break;
+            cursor = next;
+        }
+        if (cursor == name || filenameQuote) { errno = EINVAL; return -1; }
+        char *word = strndup(name, cursor - name);
+        if (!word) return -1;
+        const char *path = ios_expandFilename(word);
+        if (duplicate && path && path[0] && strspn(path, "0123456789") == strlen(path)) {
+            if (strlen(path) != 1 || *path > '2') { free(word); errno = EBADF; return -1; }
+            replaceStream(p, slots[target], *slots[*path - '0']);
+        } else {
+            const char *mode = input ? "r" : append ? "a" : "w";
+            if (duplicate) {
+                if (path && !strcmp(path, "-")) path = "/dev/null";
+                else if (input || target != 1) { free(word); errno = EBADF; return -1; }
+                else both = true; // >& file is the shell spelling of &> file.
+            }
+            FILE *file = dispatchCancelled() ? NULL : ios_command_fopen(path, mode);
+            int error = errno;
+            if (!file) { free(word); errno = error; return -1; }
+            replaceStream(p, slots[target], file);
+            if (both) replaceStream(p, &p->stderr, file);
+        }
+        free(word);
+        *out++ = ' ';
+        quote = previousQuote;
+    }
+    *out = 0;
+    return 0;
+}
+
 static int ios_dispatch_command(const char *inputCmd, char *const literalArgv[], bool *locked);
 
 static int ios_run_command(const char *inputCmd, char *const literalArgv[]) {
@@ -2537,7 +2821,9 @@ static int ios_run_command(const char *inputCmd, char *const literalArgv[]) {
     }
 
     int result;
-    pthread_cleanup_push(releaseCwd, NULL);
+    cwd_dispatch_scope scope = { .held = true, .previous = cwdDispatch };
+    cwdDispatch = &scope;
+    pthread_cleanup_push(releaseDispatchCwd, &scope);
     bool locked = false;
     ios_env_t *saved = ios_env_local();
     @try {
@@ -2556,6 +2842,7 @@ static int ios_run_command(const char *inputCmd, char *const literalArgv[]) {
         ios_env_use(saved);
     }
     pthread_cleanup_pop(1);
+    cwdDispatch = scope.previous;
     return result;
 }
 
@@ -2582,16 +2869,6 @@ static int ios_dispatch_command(const char *inputCmd, char *const literalArgv[],
     *locked = true;
 
     char* command;
-    // The names of the files for stdin, stdout, stderr
-    char* inputFileName = 0;
-    char* outputFileName = 0;
-    char* errorFileName = 0;
-    // Where the symbols "<", ">" or "2>" were.
-    // to be replaced by 0x0 later.
-    char* outputFileMarker = 0;
-    char* inputFileMarker = 0;
-    char* errorFileMarker = 0;
-    bool  sharedErrorOutput = false;
     currentSession->global_errno = 0;
     IOS_TRACE(@"Starting command: %s currentSession->isMainThread: %d", inputCmd, currentSession->isMainThread);
     // Don't start if the command is NULL:
@@ -2620,7 +2897,6 @@ static int ios_dispatch_command(const char *inputCmd, char *const literalArgv[],
         if (endCmd) {
             endCmd[0] = ' ';
             assert(endCmd < maxPointer);
-            // inputFileMarker = endCmd + 1;
         }
     } else command = cmd;
     // fprintf(thread_stderr, "Command sent: %s \n", command);
@@ -2641,21 +2917,29 @@ static int ios_dispatch_command(const char *inputCmd, char *const literalArgv[],
     if (sequential || ios_find_list_operator(command, "&&") || ios_find_list_operator(command, "||")) {
         pthread_mutex_unlock(&ios_system_mutex);
         *locked = false;
+        cwd_wait_scope wait;
+        beginCwdWait(&wait);
         int status = sequential ? ios_execute_sequential(command) : ios_execute_conditional(command);
+        int resumed = endCwdWait(&wait);
         free(originalCommand);
-        return status;
+        return resumed ? 130 : status;
     }
 
     // Substitution recursively dispatches commands and must run unlocked.
     pthread_mutex_unlock(&ios_system_mutex);
     *locked = false;
+    cwd_wait_scope wait = { .directory = -1 };
+    if (strstr(command, "$(") || strchr(command, '`')) beginCwdWait(&wait);
     char *expandedCmd = ios_expand_substitutions(command);
+    int expansionError = errno;
+    int resumed = endCwdWait(&wait);
+    errno = expansionError;
     bool cancelled = (!expandedCmd && errno == ECANCELED) || dispatchCancelled();
-    if (!expandedCmd || cancelled) {
+    if (!expandedCmd || cancelled || resumed) {
         if (expandedCmd != command) free(expandedCmd);
         free(originalCommand);
         ios_storeThreadId(0);
-        return cancelled ? 130 : 1;
+        return cancelled || resumed ? 130 : 1;
     }
     pthread_mutex_lock(&ios_system_mutex);
     *locked = true;
@@ -2757,8 +3041,11 @@ static int ios_dispatch_command(const char *inputCmd, char *const literalArgv[],
             return -1;
         }
 
+        releaseDispatchCwd(cwdDispatch);
+        bool suspended = ios_command_suspend_cwd();
         int result = ios_pipeline_wait(pipeline, -1);
         ios_pipeline_destroy(pipeline);
+        if (suspended && ios_command_resume_cwd()) ios_exit(130);
 
         free(originalCommand);
         return result;
@@ -2769,8 +3056,6 @@ configureStreams:
     // command < input > output 2> error, command < input > output 2>&1 or command < input >& output
     // The last two are equivalent. Vim prefers the second.
     // Search for input file "< " and output file " >"
-    if (!inputFileMarker) inputFileMarker = command;
-    outputFileMarker = inputFileMarker;
     functionParameters *params = calloc(1, sizeof(*params));
     if (params == NULL) {
         free(originalCommand);
@@ -2792,198 +3077,23 @@ configureStreams:
     child_stdin = child_stdout = child_stderr = NULL;
     params->argc = 0; params->argv = 0; params->argv_ref = 0;
     params->function = NULL; params->isPipeOut = false; params->isPipeErr = false;
-    if (!literalArgv) {
-        // scan until first "<" (input file)
-        inputFileMarker = strstrquoted(inputFileMarker, "<");
-        // scan until first non-space character:
-        if (inputFileMarker) {
-            if ((strlen(inputFileMarker) > 1) && (inputFileMarker[1] == '=')) {
-                // >= (used by pip install, e.g. "setuptools<=56"
-                // This is very specific. pip needs it, other commands act differently.
-                char* doubleDashMarker = strstrquoted(command, " -- ");
-                // Is there a double dash before the ">="? If not keep going.
-                if (!doubleDashMarker || (doubleDashMarker > inputFileMarker)) {
-                    inputFileName = inputFileMarker + 1; // skip past '<'
-                }
-            } else {
-                inputFileName = inputFileMarker + 1; // skip past '<'
-            }
-            if (inputFileName) {
-                // skip past all spaces
-                while ((inputFileName[0] == ' ') && strlen(inputFileName) > 0) inputFileName++;
-            }
-        }
-        // is there a pipe ("|", "&|" or "|&")
-        // We assume here a logical command order: < before pipe, pipe before >.
-        // TODO: check what happens for unlogical commands. Refuse them, but gently.
-        // TODO: implement tee, because that has been removed
-        char* pipeMarker = strstrquoted(outputFileMarker,"&|");
-        if (!pipeMarker) pipeMarker = strstrquoted(outputFileMarker,"|&"); // both seem to work
-        if (pipeMarker) {
-            bool pushMainThread = currentSession->isMainThread;
-            currentSession->isMainThread = false;
-            if (params->stdout != 0) thread_stdout = params->stdout;
-            if (params->stderr != 0) thread_stderr = params->stderr;
-            // if popen fails, don't start the command
-            params->stdout = ios_popen(pipeMarker+2, "w");
-            params->stderr = params->stdout;
-            currentSession->isMainThread = pushMainThread;
-            pipeMarker[0] = 0x0;
-            sharedErrorOutput = true;
-            if (params->stdout == NULL) { // pipe open failed, return before we start a command
-                IOS_TRACE(@"Failed launching pipe for %s\n", pipeMarker+2);
-                ios_storeThreadId(0);
-                discardCommand(params);
-                free(originalCommand); // releases cmd, which was a strdup of inputCommand
-                pthread_mutex_unlock(&ios_system_mutex);
-                *locked = false;
-                return currentSession->global_errno;
-            }
-        } else {
-            pipeMarker = strstrquoted(outputFileMarker,"|");
-            if (pipeMarker) {
-                bool pushMainThread = currentSession->isMainThread;
-                currentSession->isMainThread = false;
-                if (params->stdout != 0) thread_stdout = params->stdout;
-                if (params->stderr != 0) thread_stderr = params->stderr; // ?????
-                // if popen fails, don't start the command
-                params->stdout = ios_popen(pipeMarker+1, "w");
-                currentSession->isMainThread = pushMainThread;
-                pipeMarker[0] = 0x0;
-                if (params->stdout == NULL) { // pipe open failed, return before we start a command
-                    IOS_TRACE(@"Failed launching pipe for %s\n", pipeMarker+1);
-                    ios_storeThreadId(0);
-                    discardCommand(params);
-                    free(originalCommand); // releases cmd, which was a strdup of inputCommand
-                    pthread_mutex_unlock(&ios_system_mutex);
-                    *locked = false;
-                    return currentSession->global_errno;
-                }
-            }
-        }
-        // We have removed the pipe part. Still need to parse the rest of the command
-        // Must scan in strstr by reverse order of inclusion. So "2>&1" before "2>" before ">"
-        errorFileMarker = strstrquoted(outputFileMarker,"&>"); // both stderr/stdout sent to same file
-        // output file name will be after "&>"
-        if (errorFileMarker) { outputFileName = errorFileMarker + 2; outputFileMarker = errorFileMarker; }
-        if (!errorFileMarker) {
-            // TODO: 2>&1 before > means redirect stderr to (current) stdout, then redirects stdout
-            // ...except with a pipe.
-            // Currently, we don't check for that.
-            errorFileMarker = strstrquoted(outputFileMarker,"2>&1"); // both stderr/stdout sent to same file
-            if (errorFileMarker) {
-                outputFileName = NULL;
-                if (params->stdout) params->stderr = params->stdout;
-                outputFileMarker = strstrquoted(outputFileMarker, ">");
-                if (outputFileMarker - errorFileMarker == 1) // the first '>' was the one from '2>&1'
-                    outputFileMarker = strstrquoted(outputFileMarker + 2, ">"); // is there one after that?
-                if (outputFileMarker)
-                    outputFileName = outputFileMarker + 1; // skip past '>'
-            }
-        }
-        if (errorFileMarker) { sharedErrorOutput = true; }
-        else {
-            // specific name for error file?
-            errorFileMarker = strstrquoted(outputFileMarker,"2>");
-            if (errorFileMarker) {
-                errorFileName = errorFileMarker + 2; // skip past "2>"
-                // skip past all spaces:
-                while ((errorFileName[0] == ' ') && strlen(errorFileName) > 0) errorFileName++;
-            }
-        }
-        // scan until first ">"
-        bool appendToFileName = false;
-        if (!sharedErrorOutput) {
-            // output and append.
-            outputFileMarker = strstrquoted(outputFileMarker, ">");
-            if (outputFileMarker) {
-                if ((strlen(outputFileMarker) > 1) && (outputFileMarker[1] == '>')) { // >>
-                    outputFileName = outputFileMarker + 2; // skip past ">>"
-                    appendToFileName = true;
-                } else if ((strlen(outputFileMarker) > 1) && (outputFileMarker[1] == '=')) {
-                    // >= (used by pip install, e.g. "setuptools>=56,!=61.0.0"
-                    // This is very specific. pip needs it, other commands act differently.
-                    char* doubleDashMarker = strstrquoted(command, " -- ");
-                    // Is there a double dash before the ">="? If not keep going.
-                    if (!doubleDashMarker || (doubleDashMarker > outputFileMarker)) {
-                        outputFileName = outputFileMarker + 1; // skip past '>'
-                    } // Otherwise do nothing
-                } else {
-                    outputFileName = outputFileMarker + 1; // skip past '>'
-                }
-            }
-        } else {
-            if (outputFileName == NULL)
-                outputFileMarker = NULL;
-        }
-        if (outputFileName) {
-            while ((outputFileName[0] == ' ') && strlen(outputFileName) > 0) outputFileName++;
-        }
-        if (errorFileName && (outputFileName == errorFileName)) {
-            // we got the same ">" twice, pick the next one ("2>" was before ">")
-            outputFileMarker = errorFileName;
-            outputFileMarker = strstrquoted(outputFileMarker, ">");
-            if (outputFileMarker) {
-                if ((strlen(outputFileMarker) > 1) && (outputFileMarker[1] == '>')) { // >>
-                    outputFileName = outputFileMarker + 2; // skip past ">>"
-                    appendToFileName = true;
-                } else {
-                    outputFileName = outputFileMarker + 1; // skip past '>'
-                }
-                while ((outputFileName[0] == ' ') && strlen(outputFileName) > 0) outputFileName++;
-            } else outputFileName = NULL; // Only "2>", but no ">". It happens.
-        }
-        if (outputFileName) {
-            char* endFile = getLastCharacterOfArgument(outputFileName);
-            if (endFile) endFile[0] = 0x00; // end output file name at first space
-            assert(endFile <= maxPointer);
-        }
-        if (inputFileName) {
-            char* endFile = getLastCharacterOfArgument(inputFileName);
-            if (endFile) endFile[0] = 0x00; // end input file name at first space
-            assert(endFile <= maxPointer);
-        }
-        if (errorFileName) {
-            char* endFile = getLastCharacterOfArgument(errorFileName);
-            if (endFile) endFile[0] = 0x00; // end error file name at first space
-            assert(endFile <= maxPointer);
-        }
-        // insert chain termination elements at the beginning of each filename.
-        // Must be done after the parsing.
-        if (inputFileMarker) inputFileMarker[0] = 0x0;
-        // There was a test " && (params->stdout == NULL)" below. Why?
-        if (outputFileMarker) outputFileMarker[0] = 0x0; // There
-        if (errorFileMarker) errorFileMarker[0] = 0x0;
-        const char *files[] = { inputFileName, outputFileName, errorFileName };
-        const char *modes[] = { "r", appendToFileName ? "a" : "w", "w" };
-        FILE **streams[] = { &params->stdin, &params->stdout, &params->stderr };
-        for (int i = 0; i < 3; i++) {
-            if (i == 2 && sharedErrorOutput) {
-                replaceStream(params, &params->stderr, params->stdout ?: thread_stdout);
-            } else if (files[i]) {
-                const char *path = ios_expandFilename((char *)files[i]);
-                if (dispatchCancelled()) {
-                    discardCommand(params);
-                    free(originalCommand);
-                    ios_storeThreadId(0);
-                    return 130;
-                }
-                FILE *file = ios_command_fopen(path, modes[i]);
-                if (!file) {
-                    fprintf(thread_stderr, "%s: %s\n", files[i], strerror(errno));
-                    discardCommand(params);
-                    free(originalCommand);
-                    ios_storeThreadId(0);
-                    return 1;
-                }
-                replaceStream(params, streams[i], file);
-            }
-        }
+    if (params->stdin == NULL) params->stdin = thread_stdin;
+    if (params->stdout == NULL) params->stdout = thread_stdout;
+    if (params->stderr == NULL) params->stderr = thread_stderr;
+    if (!literalArgv && applyRedirections(command, params) < 0) {
+        int status = dispatchCancelled() ? 130 : 1;
+        fprintf(params->stderr ?: thread_stderr, "ios_system: redirection failed: %s\n", strerror(errno));
+        fflush(params->stderr ?: thread_stderr);
+        discardCommand(params);
+        free(originalCommand);
+        ios_storeThreadId(0);
+        return status;
     }
     if (params->stdin == NULL) params->stdin = thread_stdin;
     if (params->stdout == NULL) params->stdout = thread_stdout;
     if (params->stderr == NULL) params->stderr = thread_stderr;
     IOS_TRACE(@"After files parsing, stdout %x stderr %x \n", params->stdout,  params->stderr);
+    while (*command == ' ' || *command == '\t') command++;
     int argc = 0;
     size_t capacity = 3; // first word, the split in alias name=value and NULL sentinel
     if (literalArgv) {
@@ -3416,7 +3526,10 @@ configureStreams:
             // Concurrent stages share the session status. A synchronous
             // caller needs this worker's result even if another exits first.
             void *workerResult = NULL;
-            bool waitForWorker = joinMainThread || synchronousDispatch;
+            // Async handle completion owns these streams and cancellation scope.
+            // Nested commands must finish before that handle releases them.
+            bool waitForWorker = joinMainThread || synchronousDispatch ||
+                (ios_current_cancel && ios_current_cancel->async_command);
             params->waitForWorker = waitForWorker;
             params->pid = ios_currentPid();
             params->cancel = ios_cancel_capture();
@@ -3455,7 +3568,7 @@ configureStreams:
 
             // Main commands remain joinable for external waiters. Background
             // workers are detached only when this dispatcher won't join them.
-            pthread_t cmd_thread;
+            pthread_t cmd_thread = NULL;
             pthread_attr_t attr;
             pthread_attr_init(&attr);
             // Commands expect the 8 MB of a process main thread, not 512 KB.
@@ -3475,7 +3588,12 @@ configureStreams:
                 return threadError == ECANCELED ? 130 : 1;
             }
 
-            if (waitForWorker) pthread_join(cmd_thread, &workerResult);
+            releaseDispatchCwd(cwdDispatch);
+            if (waitForWorker) {
+                bool suspended = ios_command_suspend_cwd();
+                pthread_join(cmd_thread, &workerResult);
+                if (suspended && ios_command_resume_cwd()) ios_exit(130);
+            }
             if (mainCommand) currentSession->isMainThread = true;
             return waitForWorker ? (int)(intptr_t)workerResult : currentSession->global_errno;
         } else {

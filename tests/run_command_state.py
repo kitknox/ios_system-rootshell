@@ -37,7 +37,7 @@ def check_flags(build):
 
 
 def main(work):
-    build = work / "build"
+    build = Path(os.getenv("IOS_COMMAND_BUILD_DIR", str(work / "build"))).resolve()
     products = build / "Build/Products/Debug-maccatalyst"
     sanitize = os.getenv("IOS_COMMAND_ASAN") == "1"
     for scheme in ("ios_system", "files", "awk", "shell", "text"):
@@ -64,13 +64,22 @@ def main(work):
     subprocess.run([*compiler, "-dynamiclib", ROOT / "tests/startup_cancel.m",
                     "-o", work / "startup_cancel.dylib"], check=True)
     subprocess.run([*compiler, ROOT / "tests/command_state.m", "-o", work / "test"], check=True)
+    subprocess.run([*compiler, "-Wl,-export_dynamic", ROOT / "tests/native_execution.m", "-o", work / "native-test"], check=True)
+    if not sanitize:
+        subprocess.run(["xcrun", "clang", "-target", f"{platform.machine()}-apple-ios18.0-macabi",
+                        "-isysroot", sdk, "-dynamiclib", "-undefined", "dynamic_lookup",
+                        ROOT / "tests/line_allocation_fault.c", "-o", work / "line-fault.dylib"], check=True)
     (work / "commandDictionary.plist").write_bytes((ROOT / "Resources/commandDictionary.plist").read_bytes())
     # Keep the process cwd, test files and temporary sort data in this new directory.
-    result = subprocess.run([work / "test", work], cwd=work, stderr=subprocess.PIPE,
-                            env=dict(os.environ, DYLD_FRAMEWORK_PATH=str(products), TMPDIR=str(work)))
-    if result.returncode or b"segmentation fault" in result.stderr or b"bus error" in result.stderr:
-        print(result.stderr.decode(errors="replace")[-8000:])
-        raise SystemExit(1)
+    for executable in ("test", "native-test"):
+        environment = dict(os.environ, DYLD_FRAMEWORK_PATH=str(products), TMPDIR=str(work))
+        if executable == "native-test" and not sanitize:
+            environment.update(DYLD_INSERT_LIBRARIES=str(work / "line-fault.dylib"), IOS_LINE_ALLOCATION_FAULTS="1")
+        result = subprocess.run([work / executable, work], cwd=work, stderr=subprocess.PIPE,
+                                env=environment)
+        if result.returncode or b"segmentation fault" in result.stderr or b"bus error" in result.stderr:
+            print(result.stderr.decode(errors="replace")[-8000:])
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -115,6 +115,8 @@ static __thread char tmpfname[PATH_MAX];	/* Temporary file name (for in-place ed
 const __thread char *inplace;		/* Inplace edit file extension. */
 __thread u_long linenum;
 
+static __thread FILE *compile_input;
+
 static void add_compunit(enum e_cut, char *);
 static void add_file(char *);
 static int inplace_edit(char **);
@@ -165,6 +167,8 @@ cleanup_sed(void *arg)
 	if (*tmpfname)
 		unlink(tmpfname);
 	free_spaces();
+    free_program();
+    if (compile_input) fclose(compile_input);
 	while (inputs->units) {
 		struct s_compunit *unit = inputs->units;
 		inputs->units = unit->next;
@@ -273,7 +277,7 @@ char *
 cu_fgets(char *buf, int n, int *more)
 {
 	static __thread enum {ST_EOF, ST_FILE, ST_STRING} state = ST_EOF;
-	static __thread FILE *f;		/* Current open file */
+	/* compile_input is owned by cleanup_sed. */
 	static __thread char *s;		/* Current pointer inside string */
 	static __thread char string_ident[30];
 	char *p;
@@ -289,7 +293,7 @@ again:
 		linenum = 0;
 		switch (script->type) {
 		case CU_FILE:
-            if ((f = fopen(script->s, "r")) == NULL) {
+            if ((compile_input = fopen(script->s, "r")) == NULL) {
                 err(1, "%s", script->s);
             }
 			fname = script->s;
@@ -308,16 +312,17 @@ again:
 			goto again;
 		}
 	case ST_FILE:
-		if ((p = fgets(buf, n, f)) != NULL) {
+		if ((p = fgets(buf, n, compile_input)) != NULL) {
 			linenum++;
 			if (linenum == 1 && buf[0] == '#' && buf[1] == 'n')
 				sed_nflag = 1;
 			if (more != NULL)
-				*more = !feof(f);
+				*more = !feof(compile_input);
 			return (p);
 		}
 		script = script->next;
-		(void)fclose(f);
+		(void)fclose(compile_input);
+        compile_input = NULL;
 		state = ST_EOF;
 		goto again;
 	case ST_STRING:

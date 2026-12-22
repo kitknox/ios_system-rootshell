@@ -14,6 +14,7 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <sys/stat.h>
 #include <sys/param.h>
 
 #ifdef __cplusplus
@@ -27,6 +28,7 @@ typedef struct ios_cancel_scope {
     int read_fd, write_fd;
     _Atomic(unsigned) refs;
     struct ios_cancel_scope *next;
+    void *async_command; // Retains the handle until the last worker releases the scope.
 } ios_cancel_scope_t;
 
 extern __thread ios_cancel_scope_t *ios_current_cancel;
@@ -51,6 +53,13 @@ typedef struct _sessionParameters {
     char localMiniRoot[MAXPATHLEN];
     _Atomic(pthread_t) current_command_root_thread;
     _Atomic(pthread_t) mainThreadId;
+    struct {
+        _Atomic(int) fd;
+        _Atomic(dev_t) device;
+        _Atomic(ino_t) inode;
+        _Atomic(bool) valid;
+    } streams[3];
+    _Atomic(int) tty_fd;
     FILE* stdin;
     FILE* stdout;
     FILE* stderr;
@@ -63,6 +72,9 @@ typedef struct _sessionParameters {
     char columns[5];
     char lines[5];
     bool activePager;
+
+    // New foreground dispatches wait until acknowledged cleanup has finished.
+    _Atomic(unsigned) deferred_cleanups;
 
     // Cooperative cancellation
     uint64_t last_cancel;           // Protected by cancel_lock
@@ -235,6 +247,9 @@ void ios_session_clear_cancel(sessionParameters* session);
  * @return Cancellation read fd, or -1 if unavailable
  */
 int ios_session_cancel_fd(sessionParameters* session);
+
+// Capture terminal identity while the caller still owns the FILE.
+void ios_session_record_stream(sessionParameters *, int, FILE *);
 
 #ifdef __cplusplus
 }

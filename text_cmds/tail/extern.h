@@ -53,6 +53,7 @@ struct mapinfo {
 struct file_info {
 	FILE *fp;
 	char *file_name;
+    char *file_path; /* Absolute path pinned before yielding cwd. */
 	struct stat st;
 };
 

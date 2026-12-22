@@ -351,8 +351,39 @@ init_color(const char *d)
 	return (c != NULL && c[0] != '\0' ? c : d);
 }
 
-int
-grep_main(int argc, char *argv[])
+static __thread bool *compiled_patterns;
+static __thread char *option_storage;
+static __thread char **option_words, **option_argv;
+static __thread unsigned int option_count;
+
+static void cleanup_grep(void *unused)
+{
+    clearqueue();
+    for (unsigned int i = 0; i < patterns; i++) {
+        if (compiled_patterns && compiled_patterns[i]) regfree(&r_pattern[i]);
+        free(pattern[i].pat);
+    }
+    free(compiled_patterns);
+    free(r_pattern);
+#ifndef WITHOUT_FASTMATCH
+    free(fg_pattern);
+#endif
+    free(pattern);
+    for (unsigned int i = 0; i < dpatterns; i++) free(dpattern[i].pat);
+    for (unsigned int i = 0; i < fpatterns; i++) free(fpattern[i].pat);
+    free(dpattern);
+    free(fpattern);
+    for (unsigned int i = 0; i < option_count; i++) free(option_words[i]);
+    free(option_words);
+    free(option_argv);
+    free(option_storage);
+#ifndef WITHOUT_NLS
+    if (catalog != (nl_catd)-1) catclose(catalog);
+#endif
+}
+
+static int
+grep_run(int argc, char *argv[])
 {
 	char **aargv, **eargv, *eopts;
 	char *ep;
@@ -430,6 +461,7 @@ grep_main(int argc, char *argv[])
 	needpattern = 1;
 
 	eopts = getenv("GREP_OPTIONS");
+    if (eopts) eopts = option_storage = grep_strdup(eopts);
 
 	/* support for extra arguments in GREP_OPTIONS */
 	eargc = 0;
@@ -441,15 +473,15 @@ grep_main(int argc, char *argv[])
 			if (eopts[j] == ' ')
 				eargc++;
 
-		eargv = (char **)grep_malloc(sizeof(char *) * (eargc + 1));
+		option_words = eargv = (char **)grep_malloc(sizeof(char *) * (eargc + 1));
 
 		eargc = 0;
 		/* parse extra arguments */
 		while ((str = strsep(&eopts, " ")) != NULL)
 			if (str[0] != '\0')
-				eargv[eargc++] = grep_strdup(str);
+				eargv[eargc++] = grep_strdup(str), option_count = eargc;
 
-		aargv = (char **)grep_calloc(eargc + argc + 1,
+		option_argv = aargv = (char **)grep_calloc(eargc + argc + 1,
 		    sizeof(char *));
 
 		aargv[0] = argv[0];
@@ -774,6 +806,7 @@ grep_main(int argc, char *argv[])
 	fg_pattern = grep_calloc(patterns, sizeof(*fg_pattern));
 #endif
 	r_pattern = grep_calloc(patterns, sizeof(*r_pattern));
+        compiled_patterns = grep_calloc(patterns, sizeof(*compiled_patterns));
 
 	/* Check if cheating is allowed (always is for fgrep). */
 	for (i = 0; i < patterns; ++i) {
@@ -788,6 +821,7 @@ grep_main(int argc, char *argv[])
 				    RE_ERROR_BUF);
 				errx(2, "%s", re_error);
 			}
+            compiled_patterns[i] = true;
 #ifndef WITHOUT_FASTMATCH
 		}
 #endif
@@ -814,10 +848,19 @@ grep_main(int argc, char *argv[])
 		}
 
 #ifndef WITHOUT_NLS
-	catclose(catalog);
+	/* Closed by cleanup_grep on every exit path. */
 #endif
 
 	/* Find out the correct return value according to the
 	   results and the command line option. */
 	exit(c ? (file_err ? (qflag ? 0 : 2) : 0) : (file_err ? 2 : 1));
+}
+
+int grep_main(int argc, char *argv[])
+{
+    int result;
+    pthread_cleanup_push(cleanup_grep, NULL);
+    result = grep_run(argc, argv);
+    pthread_cleanup_pop(1);
+    return result;
 }

@@ -129,6 +129,97 @@ static struct s_format cmd_fmts[] = {
 	{'\0', 0, COMMENT},
 };
 
+/* Compilation can exit before the command graph is linked or initialized.
+ * Own allocations independently of that graph so every partial program can
+ * be destroyed without following branch targets or uninitialized unions. */
+struct sed_allocation {
+    void *pointer;
+    int compiled_regex;
+    struct sed_allocation *next;
+};
+static __thread struct sed_allocation *allocations;
+struct sed_output {
+    int fd;
+    struct sed_output *next;
+};
+static __thread struct sed_output *outputs;
+
+static void *program_alloc(size_t size)
+{
+    struct sed_allocation *entry = malloc(sizeof(*entry));
+    if (!entry) err(1, "malloc");
+    entry->pointer = calloc(1, size);
+    if (!entry->pointer) { free(entry); err(1, "malloc"); }
+    entry->compiled_regex = 0;
+    entry->next = allocations;
+    allocations = entry;
+    return entry->pointer;
+}
+
+static struct sed_allocation **program_find(void *pointer)
+{
+    struct sed_allocation **entry = &allocations;
+    while (*entry && (*entry)->pointer != pointer) entry = &(*entry)->next;
+    return entry;
+}
+
+static void *program_realloc(void *pointer, size_t size)
+{
+    if (!pointer) return program_alloc(size);
+    struct sed_allocation *entry = *program_find(pointer);
+    void *next = realloc(pointer, size);
+    if (!next) err(1, "realloc");
+    entry->pointer = next;
+    return next;
+}
+
+static void program_free(void *pointer)
+{
+    if (!pointer) return;
+    struct sed_allocation **link = program_find(pointer);
+    struct sed_allocation *entry = *link;
+    *link = entry->next;
+    free(pointer);
+    free(entry);
+}
+
+int sed_program_open(const char *path, int flags, mode_t mode)
+{
+    struct sed_output *entry = malloc(sizeof(*entry));
+    if (!entry) err(1, "malloc");
+    int fd = open(path, flags, mode);
+    if (fd < 0) { free(entry); return -1; }
+    entry->fd = fd;
+    entry->next = outputs;
+    outputs = entry;
+    return fd;
+}
+
+int sed_program_close(int fd)
+{
+    struct sed_output **link = &outputs;
+    while (*link && (*link)->fd != fd) link = &(*link)->next;
+    if (*link) {
+        struct sed_output *entry = *link;
+        *link = entry->next;
+        free(entry);
+    }
+    return close(fd);
+}
+
+void free_program(void)
+{
+    while (outputs) sed_program_close(outputs->fd);
+    while (allocations) {
+        struct sed_allocation *entry = allocations;
+        allocations = entry->next;
+        if (entry->compiled_regex) regfree(entry->pointer);
+        free(entry->pointer);
+        free(entry);
+    }
+    memset(labels, 0, sizeof(labels));
+}
+
 /* The compiled program. */
 __thread struct s_command *prog;
 
@@ -185,7 +276,7 @@ semicolon:	EATSPACE();
 				goto semicolon;
 			}
 		}
-		if ((*link = cmd = malloc(sizeof(struct s_command))) == NULL)
+		if ((*link = cmd = program_alloc(sizeof(struct s_command))) == NULL)
             err(1, "malloc");
 		link = &cmd->next;
 		cmd->nonsel = cmd->inrange = 0;
@@ -196,7 +287,7 @@ semicolon:	EATSPACE();
 #define	addrchar(c)	(strchr("0123456789/\\$", (c)))
 		if (addrchar(*p)) {
 			naddr++;
-			if ((cmd->a1 = malloc(sizeof(struct s_addr))) == NULL)
+			if ((cmd->a1 = program_alloc(sizeof(struct s_addr))) == NULL)
                 err(1, "malloc");
 			p = compile_addr(p, cmd->a1);
 			EATSPACE();				/* EXTENSION */
@@ -204,7 +295,7 @@ semicolon:	EATSPACE();
 				p++;
 				EATSPACE();			/* EXTENSION */
 				naddr++;
-				if ((cmd->a2 = malloc(sizeof(struct s_addr)))
+				if ((cmd->a2 = program_alloc(sizeof(struct s_addr)))
 				    == NULL)
                     err(1, "malloc");
 				p = compile_addr(p, cmd->a2);
@@ -290,7 +381,7 @@ nonsel:		/* Now parse the command */
 			cmd->t = duptoeol(p, "w command");
 			if (aflag)
 				cmd->u.fd = -1;
-			else if ((cmd->u.fd = open(p,
+			else if ((cmd->u.fd = sed_program_open(p,
 			    O_WRONLY|O_APPEND|O_CREAT|O_TRUNC,
 			    DEFFILEMODE)) == -1)
                 err(1, "%s", p);
@@ -325,7 +416,7 @@ nonsel:		/* Now parse the command */
                 errx(1,
                      "%lu: %s: substitute pattern can not be delimited by newline or backslash",
                      linenum, fname);
-            if ((cmd->u.s = malloc(sizeof(struct s_subst))) == NULL)
+            if ((cmd->u.s = program_alloc(sizeof(struct s_subst))) == NULL)
                 err(1, "malloc");
 			p = compile_re(p, &cmd->u.s->re);
 			if (p == NULL)
@@ -455,12 +546,14 @@ compile_re(char *p, regex_t **repp)
 		*repp = NULL;
 		return (p);
 	}
-	if ((*repp = malloc(sizeof(regex_t))) == NULL)
+	if (!p) return NULL;
+	if ((*repp = program_alloc(sizeof(regex_t))) == NULL)
         err(1, "malloc");
 	if (p && (eval = regcomp(*repp, re, rflags)) != 0)
     { errx(1, "%lu: %s: RE error: %s",
 				linenum, fname, strregerror(eval, *repp));
     }
+	(*program_find(*repp))->compiled_regex = 1;
 	if (maxnsub < (*repp)->re_nsub)
 		maxnsub = (*repp)->re_nsub;
 	return (p);
@@ -487,7 +580,7 @@ compile_subst(char *p, struct s_subst *s)
 	s->maxbref = 0;
 	s->linenum = linenum;
 	asize = 2 * _POSIX2_LINE_MAX + 1;
-	if ((text = malloc(asize)) == NULL)
+	if ((text = program_alloc(asize)) == NULL)
         err(1, "malloc");
 	size = 0;
 	do {
@@ -534,7 +627,7 @@ compile_subst(char *p, struct s_subst *s)
 				}
 				*sp++ = '\0';
 				size += sp - op;
-				if ((s->new = realloc(text, size)) == NULL)
+				if ((s->new = program_realloc(text, size)) == NULL)
                     err(1, "malloc");
 				return (p);
 			} else if (*p == '\n') {
@@ -547,7 +640,7 @@ compile_subst(char *p, struct s_subst *s)
 		size += sp - op;
 		if (asize - size < _POSIX2_LINE_MAX + 1) {
 			asize *= 2;
-			if ((text = realloc(text, asize)) == NULL)
+			if ((text = program_realloc(text, asize)) == NULL)
                 err(1, "malloc");
 		}
 	} while (cu_fgets(p = lbuf, sizeof(lbuf), &more));
@@ -626,8 +719,9 @@ compile_flags(char *p, struct s_subst *s)
 			*q = '\0';
 			if (q == wfile)
                 errx(1, "%lu: %s: no wfile specified", linenum, fname);
-			s->wfile = strdup(wfile);
-			if (!aflag && (s->wfd = open(wfile,
+			s->wfile = program_alloc(strlen(wfile) + 1);
+            strcpy(s->wfile, wfile);
+			if (!aflag && (s->wfd = sed_program_open(wfile,
 			    O_WRONLY|O_APPEND|O_CREAT|O_TRUNC,
 			    DEFFILEMODE)) == -1)
                 err(1, "%s", wfile);
@@ -655,7 +749,7 @@ compile_tr(char *p, struct s_tr **py)
 	size_t oclen, oldlen, nclen, newlen;
 	mbstate_t mbs1, mbs2;
 
-	if ((*py = y = malloc(sizeof(*y))) == NULL)
+	if ((*py = y = program_alloc(sizeof(*y))) == NULL)
         err(1, "malloc");
 	y->multis = NULL;
 	y->nmultis = 0;
@@ -720,7 +814,7 @@ compile_tr(char *p, struct s_tr **py)
 				y->bytetab[(u_char)*op] = *np;
 			else {
 				y->bytetab[(u_char)*op] = 0;
-				y->multis = realloc(y->multis,
+				y->multis = program_realloc(y->multis,
 				    (y->nmultis + 1) * sizeof(*y->multis));
 				if (y->multis == NULL)
                     err(1, "malloc");
@@ -748,7 +842,7 @@ compile_text(void)
 	char lbuf[_POSIX2_LINE_MAX + 1];
 
 	asize = 2 * _POSIX2_LINE_MAX + 1;
-	if ((text = malloc(asize)) == NULL)
+	if ((text = program_alloc(asize)) == NULL)
         err(1, "malloc");
 	size = 0;
 	while (cu_fgets(lbuf, sizeof(lbuf), NULL)) {
@@ -767,12 +861,12 @@ compile_text(void)
 		}
 		if (asize - size < _POSIX2_LINE_MAX + 1) {
 			asize *= 2;
-			if ((text = realloc(text, asize)) == NULL)
+			if ((text = program_realloc(text, asize)) == NULL)
                 err(1, "malloc");
 		}
 	}
 	text[size] = '\0';
-	if ((p = realloc(text, size + 1)) == NULL)
+	if ((p = program_realloc(text, size + 1)) == NULL)
         err(1, "malloc");
 	return (p);
 }
@@ -831,7 +925,7 @@ duptoeol(char *s, const char *ctype)
 	if (ws)
         warnx("%lu: %s: whitespace after %s", linenum, fname, ctype);
 	len = s - start + 1;
-	if ((p = malloc(len)) == NULL)
+	if ((p = program_alloc(len)) == NULL)
         err(1, "malloc");
 	return (memmove(p, start, len));
 }
@@ -863,7 +957,7 @@ fixuplabel(struct s_command *cp, struct s_command *end)
 			if ((cp->u.c = findlabel(cp->t)) == NULL)
             { errx(1, "%lu: %s: undefined label '%s'", linenum, fname, cp->t);
             }
-			free(cp->t);
+			program_free(cp->t);
 			break;
 		case '{':
 			/* Do interior commands. */
@@ -889,7 +983,7 @@ enterlabel(struct s_command *cp)
 		if (lh->lh_hash == h && strcmp(cp->t, lh->lh_cmd->t) == 0)
         { errx(1, "%lu: %s: duplicate label '%s'", linenum, fname, cp->t);
         }
-	if ((lh = malloc(sizeof *lh)) == NULL)
+	if ((lh = program_alloc(sizeof *lh)) == NULL)
         err(1, "malloc");
 	lh->lh_next = *lhp;
 	lh->lh_hash = h;
@@ -942,12 +1036,12 @@ uselabel(void)
 			 * labels that are never used or jumps to labels that do not exist."
 			 */
 			if (COMPAT_MODE("bin/sed", "Unix2003")) {
-				free(lh);
+				program_free(lh);
 				continue;
 			}
 			if (!lh->lh_ref)
                 warnx("%lu: %s: unused label '%s'", linenum, fname, lh->lh_cmd->t);
-			free(lh);
+			program_free(lh);
 		}
 	}
 }

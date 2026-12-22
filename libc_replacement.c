@@ -36,6 +36,11 @@
 #undef nanosleep
 #undef fwrite
 #undef fread
+#undef getc
+#undef getline
+#undef getdelim
+#undef fgetwln
+#undef fgetln
 #undef fgetc
 #undef fgets
 #undef puts
@@ -85,6 +90,27 @@ static void executeWebAssemblyCommandsInOrder(void) {
     orderOfWebAssemblyCommands = 0;
 }
 
+// Descriptor waits do not depend on cwd. Reacquire ownership before any
+// command code runs again, including on timeout, errors, or cancellation.
+static int resume_after_wait(bool suspended, int result, int error) {
+    if (suspended) {
+        int resumed = ios_command_resume_cwd();
+        if (resumed) { errno = resumed == ECANCELED ? EINTR : resumed; return -1; }
+    }
+    errno = error;
+    return result;
+}
+
+static int wait_poll(struct pollfd *fds, nfds_t count, int timeout) {
+    if (timeout != 0) {
+        int ready = poll(fds, count, 0);
+        if (ready != 0) return ready;
+    }
+    bool suspended = timeout != 0 && ios_command_suspend_cwd();
+    int result = poll(fds, count, timeout);
+    return resume_after_wait(suspended, result, errno);
+}
+
 static int ios_wait_for_cancel_or_timeout_ms(int timeout_ms) {
     if (ios_sessionCancelRequested()) {
         errno = EINTR;
@@ -93,7 +119,7 @@ static int ios_wait_for_cancel_or_timeout_ms(int timeout_ms) {
 
     int cancel_fd = ios_sessionCancelFD();
     if (cancel_fd < 0) {
-        return poll(NULL, 0, timeout_ms);
+        return wait_poll(NULL, 0, timeout_ms);
     }
 
     struct pollfd cancel_pollfd;
@@ -101,7 +127,7 @@ static int ios_wait_for_cancel_or_timeout_ms(int timeout_ms) {
     cancel_pollfd.events = POLLIN | POLLERR | POLLHUP;
     cancel_pollfd.revents = 0;
 
-    int result = poll(&cancel_pollfd, 1, timeout_ms);
+    int result = wait_poll(&cancel_pollfd, 1, timeout_ms);
     if (result <= 0) {
         return result;
     }
@@ -204,7 +230,7 @@ static int ios_wait_for_fd_or_cancel(int fd, short events, int timeout_ms) {
     fds[1].revents = 0;
 
     for (;;) {
-        int result = poll(fds, 2, timeout_ms);
+        int result = wait_poll(fds, 2, timeout_ms);
         if (result < 0) {
             if (errno == EINTR && !ios_sessionCancelRequested()) {
                 continue;
@@ -219,6 +245,9 @@ static int ios_wait_for_fd_or_cancel(int fd, short events, int timeout_ms) {
             return -1;
         }
         if (fds[0].revents & POLLNVAL) {
+            // Darwin cannot poll some valid character devices, including
+            // /dev/null. Let their native read determine EOF or an error.
+            if (fcntl(fd, F_GETFD) >= 0) return 0;
             errno = EBADF;
             return -1;
         }
@@ -264,20 +293,6 @@ static int wait_for_stream_input(FILE *stream) {
     }
     int fd = fileno(stream);
     return fd < 0 ? 0 : ios_wait_for_fd_or_cancel(fd, POLLIN, -1);
-}
-
-static bool ios_fgets_satisfied_by_buffer(FILE *stream, int size) {
-    size_t buffered = ios_stream_buffered_input(stream);
-    if (size <= 1) {
-        return true;
-    }
-    if (buffered >= (size_t)(size - 1)) {
-        return true;
-    }
-    if (buffered == 0) {
-        return false;
-    }
-    return memchr(stream->_p, '\n', buffered) != NULL;
 }
 
 static bool ios_should_abort_stdio_write(FILE *stream) {
@@ -428,10 +443,10 @@ int ios_select(int nfds, fd_set *restrict readfds, fd_set *restrict writefds, fd
     FD_SET(cancel_fd, &local_readfds);
 
     int effective_nfds = (cancel_fd >= nfds) ? cancel_fd + 1 : nfds;
+    bool suspended = (!timeout || timeout->tv_sec || timeout->tv_usec) && ios_command_suspend_cwd();
     int result = select(effective_nfds, &local_readfds, writefds, errorfds, timeout);
-    if (result <= 0) {
-        return result;
-    }
+    result = resume_after_wait(suspended, result, errno);
+    if (result < 0) return result;
 
     if (FD_ISSET(cancel_fd, &local_readfds)) {
         errno = EINTR;
@@ -468,10 +483,10 @@ int ios_pselect(int nfds, fd_set *restrict readfds, fd_set *restrict writefds, f
     FD_SET(cancel_fd, &local_readfds);
 
     int effective_nfds = (cancel_fd >= nfds) ? cancel_fd + 1 : nfds;
+    bool suspended = (!timeout || timeout->tv_sec || timeout->tv_nsec) && ios_command_suspend_cwd();
     int result = pselect(effective_nfds, &local_readfds, writefds, errorfds, timeout, sigmask);
-    if (result <= 0) {
-        return result;
-    }
+    result = resume_after_wait(suspended, result, errno);
+    if (result < 0) return result;
 
     if (FD_ISSET(cancel_fd, &local_readfds)) {
         errno = EINTR;
@@ -495,7 +510,7 @@ int ios_poll(struct pollfd fds[], nfds_t nfds, int timeout) {
 
     int cancel_fd = ios_sessionCancelFD();
     if (cancel_fd < 0) {
-        return poll(fds, nfds, timeout);
+        return wait_poll(fds, nfds, timeout);
     }
 
     struct pollfd stack_fds[65];
@@ -524,8 +539,8 @@ int ios_poll(struct pollfd fds[], nfds_t nfds, int timeout) {
     local_fds[nfds].events = POLLIN | POLLERR | POLLHUP;
     local_fds[nfds].revents = 0;
 
-    int result = poll(local_fds, nfds + 1, timeout);
-    if (result <= 0) {
+    int result = wait_poll(local_fds, nfds + 1, timeout);
+    if (result < 0) {
         if (heap_allocated) {
             free(local_fds);
         }
@@ -563,26 +578,57 @@ size_t ios_fwrite(const void *restrict ptr, size_t size, size_t nitems, FILE *re
     return fwrite(ptr, size, nitems, stream);
 }
 
+// Darwin exposes the stdio error flag alongside the buffer fields used above.
+// Allocation failures must remain distinguishable from clean EOF for callers
+// such as sed's in-place editor, which discards its temporary output on error.
+static int stream_error(FILE *stream, int error) {
+    flockfile(stream);
+    stream->_flags |= __SERR;
+    funlockfile(stream);
+    errno = error;
+    return -1;
+}
+
 size_t ios_fread(void *restrict ptr, size_t size, size_t nitems, FILE *restrict stream) {
-    if (stream == NULL) {
-        errno = EINVAL;
-        return 0;
+    if (!stream) { errno = EINVAL; return 0; }
+    if (!size || !nitems) return 0;
+    if (nitems > SIZE_MAX / size) { errno = EOVERFLOW; return 0; }
+    size_t requested = size * nitems, length = 0;
+    unsigned char *out = ptr;
+    while (length < requested) {
+        if (ios_sessionCancelRequested()) { stream_error(stream, EINTR); break; }
+        if (feof(stream) || ferror(stream)) break;
+        size_t available = ios_stream_buffered_input(stream);
+        if (available) {
+            size_t count = requested - length < available ? requested - length : available;
+            size_t got = fread(out + length, 1, count, stream);
+            length += got;
+            if (got != count) break;
+        } else if ((stream->_flags & (__SNBF | __SRD)) == (__SNBF | __SRD) && fileno(stream) >= 0) {
+            // fread on an unbuffered FILE may itself issue one-byte reads.
+            // Read a bounded block after readiness, retaining stdio's EOF,
+            // error and offset semantics without waiting to fill the block.
+            if (wait_for_stream_input(stream) < 0) { stream_error(stream, errno); break; }
+            size_t count = requested - length;
+            if (count > 65536) count = 65536;
+            flockfile(stream);
+            ssize_t got = read(fileno(stream), out + length, count);
+            int error = errno;
+            stream->_flags &= ~__SOFF;
+            if (!got) stream->_flags |= __SEOF;
+            if (got < 0 && error != EINTR) stream->_flags |= __SERR;
+            funlockfile(stream);
+            errno = error;
+            if (got < 0 && error == EINTR) continue;
+            if (got <= 0) break;
+            length += (size_t)got;
+        } else {
+            int ch = ios_fgetc(stream);
+            if (ch == EOF) break;
+            out[length++] = ch;
+        }
     }
-    if (ios_sessionCancelRequested()) {
-        errno = EINTR;
-        return 0;
-    }
-    size_t requested = 0;
-    if (size != 0 && nitems > (SIZE_MAX / size)) {
-        requested = SIZE_MAX;
-    } else {
-        requested = size * nitems;
-    }
-    if (ios_stream_buffered_input(stream) < requested &&
-        wait_for_stream_input(stream) < 0) {
-        return 0;
-    }
-    return fread(ptr, size, nitems, stream);
+    return length / size;
 }
 
 int ios_fgetc(FILE *stream) {
@@ -591,30 +637,137 @@ int ios_fgetc(FILE *stream) {
         return EOF;
     }
     if (ios_sessionCancelRequested()) {
-        errno = EINTR;
+        stream_error(stream, EINTR);
         return EOF;
     }
+    if (feof(stream) || ferror(stream)) return EOF;
     if (ios_stream_buffered_input(stream) == 0 &&
         wait_for_stream_input(stream) < 0) {
+        stream_error(stream, errno);
         return EOF;
     }
     return fgetc(stream);
 }
 
 char *ios_fgets(char *restrict s, int size, FILE *restrict stream) {
-    if (stream == NULL) {
-        errno = EINVAL;
-        return NULL;
+    if (!s || !stream || size <= 0) { errno = EINVAL; return NULL; }
+    int count = 0;
+    while (count < size - 1) {
+        int ch = ios_fgetc(stream);
+        if (ch == EOF) {
+            if (!count || ios_sessionCancelRequested()) return NULL;
+            break;
+        }
+        s[count++] = ch;
+        if (ch == '\n') break;
     }
-    if (ios_sessionCancelRequested()) {
-        errno = EINTR;
-        return NULL;
+    s[count] = 0;
+    return s;
+}
+
+
+ssize_t ios_getdelim(char **line, size_t *capacity, int delimiter, FILE *stream) {
+    if (!line || !capacity || !stream) { errno = EINVAL; return -1; }
+    if (!*line || !*capacity) {
+        char *initial = realloc(*line, 128);
+        if (!initial) return stream_error(stream, ENOMEM);
+        *line = initial;
+        *capacity = 128;
     }
-    if (!ios_fgets_satisfied_by_buffer(stream, size) &&
-        wait_for_stream_input(stream) < 0) {
-        return NULL;
+    size_t length = 0;
+    for (;;) {
+        int ch = ios_fgetc(stream);
+        if (ch == EOF) {
+            if (!length || ios_sessionCancelRequested() || ferror(stream)) return -1;
+            break;
+        }
+        // Copy the already buffered portion in one operation. Never ask libc
+        // to fetch another buffer without polling for cancellation first.
+        size_t available = ios_stream_buffered_input(stream);
+        char *end = available ? memchr(stream->_p, delimiter, available) : NULL;
+        size_t extra = ch == (unsigned char)delimiter ? 0 : end ? (size_t)(end - (char *)stream->_p) + 1 : available;
+        if (length > (size_t)SSIZE_MAX - extra - 2) { return stream_error(stream, EOVERFLOW); }
+        size_t needed = length + extra + 2;
+        if (!*line || *capacity < needed) {
+            size_t grown = needed < 128 ? 128 : needed;
+            if (*line && *capacity <= SIZE_MAX / 2 && grown < *capacity * 2) grown = *capacity * 2;
+            char *next = realloc(*line, grown);
+            if (!next) return stream_error(stream, ENOMEM);
+            *line = next; *capacity = grown;
+        }
+        (*line)[length++] = ch;
+        if (extra) length += fread(*line + length, 1, extra, stream);
+        if (ch == (unsigned char)delimiter || end) break;
     }
-    return fgets(s, size, stream);
+    (*line)[length] = 0;
+    return (ssize_t)length;
+}
+
+ssize_t ios_getline(char **line, size_t *capacity, FILE *stream) {
+    return ios_getdelim(line, capacity, '\n', stream);
+}
+
+typedef struct stream_line {
+    FILE *stream;
+    char *line;
+    wchar_t *wide;
+    size_t wide_capacity;
+    size_t capacity;
+    struct stream_line *next;
+} stream_line;
+static pthread_key_t lineKey;
+static pthread_once_t lineOnce = PTHREAD_ONCE_INIT;
+static int lineKeyError;
+static void free_lines(void *context) {
+    stream_line *entry = context;
+    while (entry) { stream_line *next = entry->next; free(entry->line); free(entry->wide); free(entry); entry = next; }
+}
+static void init_line_key(void) { lineKeyError = pthread_key_create(&lineKey, free_lines); }
+char *ios_fgetln(FILE *stream, size_t *length) {
+    if (!stream || !length) { errno = EINVAL; return NULL; }
+    *length = 0;
+    pthread_once(&lineOnce, init_line_key);
+    if (lineKeyError) { stream_error(stream, lineKeyError); return NULL; }
+    stream_line *entries = pthread_getspecific(lineKey), *entry = entries;
+    while (entry && entry->stream != stream) entry = entry->next;
+    if (!entry) {
+        entry = calloc(1, sizeof(*entry));
+        if (!entry) { stream_error(stream, ENOMEM); return NULL; }
+        entry->stream = stream; entry->next = entries;
+        int error = pthread_setspecific(lineKey, entry);
+        if (error) { free(entry); stream_error(stream, error); return NULL; }
+    }
+    ssize_t count = ios_getline(&entry->line, &entry->capacity, stream);
+    if (count < 0) return NULL;
+    *length = count;
+    return entry->line;
+}
+
+wchar_t *ios_fgetwln(FILE *stream, size_t *length) {
+    if (!stream || !length) { errno = EINVAL; return NULL; }
+    size_t bytes;
+    char *line = ios_fgetln(stream, &bytes);
+    *length = 0;
+    if (!line) return NULL;
+    stream_line *entry = pthread_getspecific(lineKey);
+    while (entry->stream != stream) entry = entry->next;
+    if (bytes > SIZE_MAX / sizeof(wchar_t) - 1) { stream_error(stream, EOVERFLOW); return NULL; }
+    if (entry->wide_capacity < bytes + 1) {
+        wchar_t *wide = realloc(entry->wide, (bytes + 1) * sizeof(*wide));
+        if (!wide) { stream_error(stream, ENOMEM); return NULL; }
+        entry->wide = wide; entry->wide_capacity = bytes + 1;
+    }
+    mbstate_t state = {0};
+    size_t offset = 0;
+    while (offset < bytes) {
+        wchar_t ch;
+        size_t count = mbrtowc(&ch, line + offset, bytes - offset, &state);
+        if (count == (size_t)-1 || count == (size_t)-2) { stream_error(stream, EILSEQ); return NULL; }
+        entry->wide[(*length)++] = ch;
+        offset += count ?: 1;
+    }
+    entry->wide[*length] = 0;
+    return entry->wide;
 }
 
 int ios_puts(const char *s) {
@@ -799,7 +952,7 @@ int ios_command_fclose(FILE *stream) {
     if (stream == stdin || stream == stdout || stream == stderr ||
         stream == thread_stdin || stream == thread_stdout || stream == thread_stderr)
         return 0;
-    return fclose(stream);
+    return ios_pclose(stream);
 }
 
 void ios_releaseThread(pthread_t thread) {

@@ -54,3 +54,7 @@ int	 lastline(void);
 void	 process(void);
 void	 free_spaces(void);
 char	*strregerror(int, regex_t *);
+
+void free_program(void);
+int sed_program_open(const char *, int, mode_t);
+int sed_program_close(int);

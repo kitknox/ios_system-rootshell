@@ -26,7 +26,7 @@ typedef enum {
     IOS_CMD_RUNNING,        // Currently executing
     IOS_CMD_COMPLETED,      // Finished successfully (exit code 0)
     IOS_CMD_FAILED,         // Finished with error (exit code != 0)
-    IOS_CMD_KILLED,         // Terminated by signal
+    IOS_CMD_KILLED,         // Cancellation acknowledged, cleanup may be deferred
     IOS_CMD_TIMEOUT         // Exceeded timeout (if applicable)
 } ios_command_status_t;
 
@@ -48,8 +48,15 @@ typedef struct {
  * Execute command asynchronously
  *
  * Launches the command in a background thread and returns immediately.
- * With a finite timeout, supply descriptor-backed streams with no buffered
- * data pending. The worker uses independent FILEs sharing the file offsets.
+ * Descriptor-backed streams with no buffered input are duplicated before
+ * launch. Timeouts and cancellation parked on cwd reacquisition can return
+ * before worker cleanup finishes. Further commands in that session wait for
+ * that cleanup before starting.
+ * Completion callbacks run after cleanup, so callback data must remain valid
+ * until that callback. Copies share the caller's file offsets.
+ * Custom streams or buffered input are borrowed without a finite timeout.
+ * Their cancellation waits for worker cleanup to preserve the stream lifetime.
+ * A finite timeout requires descriptor-backed streams with no buffered input.
  * The returned handle can be used to query status, wait for completion,
  * or kill the command.
  *
@@ -145,7 +152,11 @@ const char* ios_command_get_string(ios_command_t* cmd);
  * Kill running command
  *
  * Requests command cancellation if it's still running.
- * The command is marked killed only after the worker thread actually exits.
+ * Actively executing commands complete only after worker cleanup. A command
+ * demonstrably parked waiting to reacquire cwd can acknowledge exit code 130
+ * early if its streams were copied. Further dispatches in that session wait
+ * for cleanup, which retains private streams and session references until it
+ * can safely resume. The completion callback runs after cleanup.
  *
  * @param cmd Command handle
  * @return 0 on success, -1 on error

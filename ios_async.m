@@ -30,6 +30,8 @@ struct _ios_command_handle {
     FILE* error;
     void* session;
     bool owns_session;
+    bool owns_streams;
+    bool cleanup_pending; // Protected by mutex; blocks the next session dispatch.
 
     // Status tracking
     _Atomic(ios_command_status_t) status;   // Current status
@@ -85,6 +87,10 @@ int ios_async_begin_dispatch(sessionParameters *session) {
     } else {
         cmd->active_session = session;
         cmd->cancel = ios_current_cancel = ios_session_begin_async(session, cmd->submitted_generation);
+        if (cmd->cancel) {
+            atomic_fetch_add(&cmd->ref_count, 1);
+            cmd->cancel->async_command = cmd;
+        }
         if (!cmd->cancel) result = 1;
         else if (ios_sessionCancelRequested()) result = 130;
     }
@@ -99,18 +105,52 @@ static void request_stop(ios_command_t *cmd) {
     if (cmd->cancel) ios_cancel_request(cmd->cancel);
 }
 
+static void defer_cleanup(ios_command_t *cmd) {
+    if (cmd->active_session && !cmd->cleanup_pending) {
+        cmd->cleanup_pending = true;
+        atomic_fetch_add(&cmd->active_session->deferred_cleanups, 1);
+    }
+}
+
 static void expire_command(ios_command_t *cmd) {
     ios_command_status_t status = atomic_load(&cmd->status);
     if (status != IOS_CMD_PENDING && status != IOS_CMD_RUNNING) return;
     request_stop(cmd);
+    defer_cleanup(cmd);
     atomic_store(&cmd->status, IOS_CMD_TIMEOUT);
     pthread_cond_broadcast(&cmd->done);
+}
+
+// Safe cleanup may need to wait for cwd after the user-facing wait finishes.
+// Private streams and the worker reference keep that deferred cleanup alive.
+static void publish_cancelled(ios_command_t *cmd) {
+    if (!cmd->owns_streams && (cmd->input || cmd->output || cmd->error)) return;
+    defer_cleanup(cmd);
+    atomic_store(&cmd->exit_code, 130);
+    atomic_store(&cmd->status, IOS_CMD_KILLED);
+    pthread_cond_broadcast(&cmd->done);
+}
+
+void ios_async_observe_cancellation(ios_cancel_scope_t *scope) {
+    ios_command_t *cmd = scope ? scope->async_command : NULL;
+    if (!cmd || !atomic_load(&scope->requested)) return;
+    pthread_mutex_lock(&cmd->mutex);
+    ios_command_status_t status = atomic_load(&cmd->status);
+    if (status == IOS_CMD_RUNNING || status == IOS_CMD_PENDING) {
+        if (check_timeout(cmd)) expire_command(cmd);
+        else {
+            atomic_store(&cmd->kill_requested, true);
+            publish_cancelled(cmd);
+        }
+    }
+    pthread_mutex_unlock(&cmd->mutex);
 }
 
 // A timed wait can return before the worker stops using its FILEs. Duplicate
 // caller-supplied descriptors before starting, preserving merged stdout/stderr.
 static FILE *copy_stream(FILE *stream, const char *mode) {
     if (!stream) return NULL;
+    if (*mode == 'w' && fflush(stream) != 0) return NULL;
     int fd = dup(fileno(stream));
     if (fd < 0) return NULL;
     FILE *copy = fdopen(fd, mode);
@@ -120,7 +160,7 @@ static FILE *copy_stream(FILE *stream, const char *mode) {
 }
 
 static void close_streams(ios_command_t *cmd) {
-    if (cmd->timeout_ms < 0) return;
+    if (!cmd->owns_streams) return;
     if (cmd->input) fclose(cmd->input);
     if (cmd->error && cmd->error != cmd->output) fclose(cmd->error);
     if (cmd->output) fclose(cmd->output);
@@ -175,8 +215,13 @@ static void* command_thread_func(void* arg) {
     pendingCommand = NULL;
     pthread_mutex_lock(&cmd->mutex);
     if (cmd->cancel) {
+        if (atomic_load(&cmd->cancel->requested)) atomic_store(&cmd->kill_requested, true);
         ios_session_end_async(cmd->active_session, cmd->cancel);
         cmd->cancel = ios_current_cancel = NULL;
+    }
+    if (cmd->cleanup_pending) {
+        atomic_fetch_sub(&cmd->active_session->deferred_cleanups, 1);
+        cmd->cleanup_pending = false;
     }
     cmd->active_session = NULL;
     pthread_mutex_unlock(&cmd->mutex);
@@ -193,11 +238,15 @@ static void* command_thread_func(void* arg) {
 
     // A late worker must never replace an already-observed timeout.
     ios_command_status_t status;
-    if (atomic_load(&cmd->status) == IOS_CMD_TIMEOUT || check_timeout(cmd)) {
+    if (atomic_load(&cmd->status) == IOS_CMD_KILLED) {
+        status = IOS_CMD_KILLED;
+        result = 130;
+    } else if (atomic_load(&cmd->status) == IOS_CMD_TIMEOUT || check_timeout(cmd)) {
         status = IOS_CMD_TIMEOUT;
         result = -1;
     } else if (atomic_load(&cmd->kill_requested)) {
         status = IOS_CMD_KILLED;
+        result = 130;
     } else {
         status = result == 0 ? IOS_CMD_COMPLETED : IOS_CMD_FAILED;
     }
@@ -292,14 +341,21 @@ ios_command_t* ios_system_async(const char* command, const ios_async_options_t* 
         cmd->timeout_ms = -1;
     }
 
-    if (cmd->timeout_ms >= 0) {
+    if (cmd->timeout_ms >= 0)
         cmd->deadline_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC) +
                            (uint64_t)cmd->timeout_ms * 1000000;
-        cmd->input = copy_stream(options->input, "r");
-        cmd->output = copy_stream(options->output, "w");
-        cmd->error = options->error == options->output ? cmd->output : copy_stream(options->error, "w");
-        if ((options->input && !cmd->input) || (options->output && !cmd->output) ||
-            (options->error && !cmd->error)) {
+    FILE *input = cmd->input, *output = cmd->output, *error = cmd->error;
+    // Descriptor-backed streams can outlive an early cancellation result.
+    // Preserve the borrowing contract for custom funopen streams and buffered
+    // input, whose unread bytes cannot be reproduced by duplicating an fd.
+    bool copyable = (!input || (fileno(input) >= 0 && input->_r == 0)) &&
+                    (!output || fileno(output) >= 0) && (!error || fileno(error) >= 0);
+    if (copyable || cmd->timeout_ms >= 0) {
+        cmd->owns_streams = true;
+        cmd->input = copy_stream(input, "r");
+        cmd->output = copy_stream(output, "w");
+        cmd->error = error == output ? cmd->output : copy_stream(error, "w");
+        if ((input && !cmd->input) || (output && !cmd->output) || (error && !cmd->error)) {
             close_streams(cmd);
             free(cmd->command);
             free(cmd);

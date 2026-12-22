@@ -115,6 +115,7 @@ top:
 		cp = prog;
 redirect:
 		while (cp != NULL) {
+            if (ios_sessionCancelRequested()) ios_exit(130);
 			if (!applies(cp)) {
 				cp = cp->next;
 				continue;
@@ -237,7 +238,7 @@ redirect:
 			case 'w':
 				if (pd)
 					break;
-				if (cp->u.fd == -1 && (cp->u.fd = open(cp->t,
+				if (cp->u.fd == -1 && (cp->u.fd = sed_program_open(cp->t,
 				    O_WRONLY|O_APPEND|O_CREAT|O_TRUNC,
                     DEFFILEMODE)) == -1) {
                     err(1, "%s", cp->t);
@@ -424,7 +425,7 @@ substitute(struct s_command *cp)
 
 	/* Handle the 'w' flag. */
 	if (cp->u.s->wfile && !pd) {
-		if (cp->u.s->wfd == -1 && (cp->u.s->wfd = open(cp->u.s->wfile,
+		if (cp->u.s->wfd == -1 && (cp->u.s->wfd = sed_program_open(cp->u.s->wfile,
             O_WRONLY|O_APPEND|O_CREAT|O_TRUNC, DEFFILEMODE)) == -1) {
             err(1, "%s", cp->u.s->wfile);
         }
@@ -724,13 +725,13 @@ cfclose(struct s_command *cp, struct s_command *end)
 	for (; cp != end; cp = cp->next)
 		switch(cp->code) {
 		case 's':
-            if (cp->u.s->wfd != -1 && close(cp->u.s->wfd)) {
+            if (cp->u.s->wfd != -1 && sed_program_close(cp->u.s->wfd)) {
                 err(1, "%s", cp->u.s->wfile);
             }
             cp->u.s->wfd = -1;
         break;
         case 'w':
-            if (cp->u.fd != -1 && close(cp->u.fd)) {
+            if (cp->u.fd != -1 && sed_program_close(cp->u.fd)) {
                 err(1, "%s", cp->t);
             }
             cp->u.fd = -1;

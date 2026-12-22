@@ -451,7 +451,7 @@ set_events(file_info_t *files)
 }
 
 static int
-wait_for_follow_event(int *n)
+wait_for_follow_event_owned(int *n)
 {
 	int wait_result;
 	struct pollfd pfd;
@@ -496,6 +496,18 @@ wait_for_follow_event(int *n)
 
 	*n = 0;
 	return (0);
+}
+
+static int
+wait_for_follow_event(int *n)
+{
+    bool suspended = ios_command_suspend_cwd();
+    int result = wait_for_follow_event_owned(n);
+    if (suspended && ios_command_resume_cwd() != 0) {
+        rval = 130;
+        return 1;
+    }
+    return result;
 }
 
 static void
@@ -556,8 +568,8 @@ follow(file_info_t *files, enum STYLE style, off_t off)
 		for (i = 0, file = files; i < no_files; i++, file++) {
 			if (! file->fp)
 				continue;
-			if (Fflag && file->fp && fileno(file->fp) != STDIN_FILENO) {
-				if (stat(file->file_name, &sb2) == 0 &&
+			if (Fflag && file->fp && file->file_path) {
+				if (stat(file->file_path, &sb2) == 0 &&
 				    (sb2.st_ino != file->st.st_ino ||
 				     sb2.st_dev != file->st.st_dev ||
 				     sb2.st_nlink == 0)) {
@@ -565,7 +577,7 @@ follow(file_info_t *files, enum STYLE style, off_t off)
 						goto done;
 					if (!file->fp)
 						continue;
-					file->fp = freopen(file->file_name, "r", file->fp);
+					file->fp = freopen(file->file_path, "r", file->fp);
 					if (file->fp == NULL) {
 						ierr();
 						continue;

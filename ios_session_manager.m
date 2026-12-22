@@ -5,6 +5,7 @@
 
 #include "ios_session_manager.h"
 #include "ios_env_manager.h"
+#include "ios_async.h"
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
@@ -384,6 +385,7 @@ static bool init_cancel(ios_cancel_scope_t *scope) {
     atomic_init(&scope->requested, false);
     atomic_init(&scope->refs, 1);
     scope->next = NULL;
+    scope->async_command = NULL;
     scope->read_fd = scope->write_fd = -1;
     int fds[2];
     if (pipe(fds) != 0) return false;
@@ -407,7 +409,9 @@ void ios_cancel_release(ios_cancel_scope_t *scope) {
     if (!scope || atomic_fetch_sub(&scope->refs, 1) != 1) return;
     close(scope->read_fd);
     close(scope->write_fd);
+    ios_command_t *command = scope->async_command;
     free(scope);
+    if (command) ios_command_release(command);
 }
 
 static void clear_cancel_locked(sessionParameters *session) {
@@ -452,8 +456,30 @@ void ios_session_end_async(sessionParameters *session, ios_cancel_scope_t *scope
 /**
  * Initialize session parameters with default values
  */
+void ios_session_record_stream(sessionParameters *session, int index, FILE *stream) {
+    int fd = stream ? fileno(stream) : -1;
+    struct stat info;
+    atomic_store(&session->streams[index].valid, false);
+    atomic_store(&session->streams[index].fd, fd);
+    if (fd >= 0 && fstat(fd, &info) == 0) {
+        atomic_store(&session->streams[index].device, info.st_dev);
+        atomic_store(&session->streams[index].inode, info.st_ino);
+        atomic_store(&session->streams[index].valid, true);
+    }
+}
+
 void ios_session_init_params(sessionParameters* sp) {
 
+    for (int i = 0; i < 3; i++) {
+        atomic_init(&sp->streams[i].fd, -1);
+        atomic_init(&sp->streams[i].device, 0);
+        atomic_init(&sp->streams[i].inode, 0);
+        atomic_init(&sp->streams[i].valid, false);
+    }
+    atomic_init(&sp->tty_fd, STDIN_FILENO);
+    ios_session_record_stream(sp, 0, stdin);
+    ios_session_record_stream(sp, 1, stdout);
+    ios_session_record_stream(sp, 2, stderr);
     sp->environment = ios_env_defaults();
     sp->aliases = (__bridge_retained void *)[NSMutableDictionary new];
     sp->isMainThread = true;
@@ -482,6 +508,7 @@ void ios_session_init_params(sessionParameters* sp) {
     strcpy(sp->columns, "80");
     strcpy(sp->lines, "80");  // Match original (was "80" not "25")
     sp->activePager = false;
+    atomic_init(&sp->deferred_cleanups, 0);
     sp->last_cancel = 0;
     init_cancel(&sp->cancel);
 
