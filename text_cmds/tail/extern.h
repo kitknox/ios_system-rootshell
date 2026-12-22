@@ -40,7 +40,7 @@
 		oerr(); \
 	} while(0)
 
-#define TAILMAPLEN (4<<20)
+#define TAILMAPLEN (128<<10)
 
 struct mapinfo {
 	off_t	mapoff;

@@ -161,6 +161,8 @@ bracket(s)
 	char *p;
 
 	switch (s->str[1]) {
+	case '\0':				/* "[" ends the string */
+		return (0);
 	case ':':				/* "[:class:]" */
 		if ((p = strchr(s->str + 2, ']')) == NULL)
 			return (0);

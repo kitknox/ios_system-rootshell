@@ -121,21 +121,20 @@ int openurl_main(int argc, char *argv[]) {
     return -1;
   }
   
+#if TARGET_OS_VISION
+  // UIApplication openURL is not available on visionOS
+  // visionOS apps should use NSWorkspace or other appropriate APIs
+  fprintf(thread_stderr, "openURL is not supported on visionOS\n");
+  return 1;
+#else
   dispatch_async(dispatch_get_main_queue(), ^{
     NSURL *browserAppURL = __browser_app_url(locationURL);
-#if !TARGET_OS_VISION
     [[UIApplication sharedApplication] openURL:browserAppURL ?: locationURL
                                        options:@{}
                              completionHandler:nil];
-#else
-    // UIApplication openURL is not available on visionOS
-    // visionOS apps should use NSWorkspace or other appropriate APIs
-    fprintf(thread_stderr, "openURL is not supported on visionOS\n");
-#endif
   });
-  
-  
   return 0;
+#endif
 }
 
 // MARK: - File path
@@ -159,8 +158,11 @@ int open_main(int argc, char *argv[]) {
 
       UIWindow *window = __get_key_window();
 
+      // The command has already returned, so its streams are gone. This
+      // block runs on the main thread, where thread_stderr is NULL.
       if (!window) {
-        fputs("Cannot find a window. This command require an UI for opening files.\n", thread_stderr);
+        NSLog(@"open: no foreground window to present from");
+        return;
       }
 
       UIViewController *topController = window.rootViewController;
@@ -170,7 +172,8 @@ int open_main(int argc, char *argv[]) {
       }
       
       if (topController == NULL) {
-        fputs("Cannot find a View controller on the app window. This command require an UI for opening files.\n", thread_stderr);
+        NSLog(@"open: no view controller to present from");
+        return;
       }
       
       UIActivityViewController *activityViewController = [[UIActivityViewController alloc] initWithActivityItems:@[fileURL] applicationActivities:NULL];

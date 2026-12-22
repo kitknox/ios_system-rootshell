@@ -45,11 +45,11 @@ __FBSDID("$FreeBSD$");
 
 #include <sys/param.h>
 #include <sys/stat.h>
-#include <sys/mman.h>
 
 #include <err.h>
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,6 +59,7 @@ __FBSDID("$FreeBSD$");
 #include "extern.h"
 #include "ios_error.h"
 
+static void mapfree(void *);
 static void r_buf(FILE *);
 static void r_reg(FILE *, enum STYLE, off_t, struct stat *);
 
@@ -69,15 +70,15 @@ static void r_reg(FILE *, enum STYLE, off_t, struct stat *);
  * files by bytes, lines or the whole file.
  *
  * BYTES	display N bytes
- *	REG	mmap the file and display the lines
+ *	REG	read the file in windows and display the lines
  *	NOREG	cyclically read characters into a wrap-around buffer
  *
  * LINES	display N lines
- *	REG	mmap the file and display the lines
+ *	REG	read the file in windows and display the lines
  *	NOREG	cyclically read lines into a wrap-around array of buffers
  *
  * FILE		display the entire file
- *	REG	mmap the file and display the lines
+ *	REG	read the file in windows and display the lines
  *	NOREG	cyclically read input into a linked list of buffers
  */
 void
@@ -107,21 +108,21 @@ reverse(FILE *fp, enum STYLE style, off_t off, struct stat *sbp)
 }
 
 /*
- * r_reg -- display a regular file in reverse order by line.
+ * r_reg_window -- display a regular file in reverse order by line.
  */
 static void
-r_reg(FILE *fp, enum STYLE style, off_t off, struct stat *sbp)
+r_reg_window(FILE *fp, enum STYLE style, off_t off, struct stat *sbp,
+    struct mapinfo *mip)
 {
-	struct mapinfo map;
 	off_t curoff, size, lineend;
 	int i;
 
 	if (!(size = sbp->st_size))
 		return;
 
-	map.start = NULL;
-	map.mapoff = map.maxoff = size;
-	map.fd = fileno(fp);
+	mip->start = NULL;
+	mip->mapoff = mip->maxoff = size;
+	mip->fd = fileno(fp);
 
 	/*
 	 * Last char is special, ignore whether newline or not. Note that
@@ -130,26 +131,26 @@ r_reg(FILE *fp, enum STYLE style, off_t off, struct stat *sbp)
 	curoff = size - 2;
 	lineend = size;
 	while (curoff >= 0) {
-		if (curoff < map.mapoff ||
-		    curoff >= map.mapoff + (off_t)map.maplen) {
-			if (maparound(&map, curoff) != 0) {
+		if (curoff < mip->mapoff ||
+		    curoff >= mip->mapoff + (off_t)mip->maplen) {
+			if (maparound(mip, curoff) != 0) {
 				ierr();
 				return;
 			}
 		}
-		for (i = curoff - map.mapoff; i >= 0; i--) {
+		for (i = curoff - mip->mapoff; i >= 0; i--) {
 			if (style == RBYTES && --off == 0)
 				break;
-			if (map.start[i] == '\n')
+			if (mip->start[i] == '\n')
 				break;
 		}
 		/* `i' is either the map offset of a '\n', or -1. */
-		curoff = map.mapoff + i;
+		curoff = mip->mapoff + i;
 		if (i < 0)
 			continue;
 
 		/* Print the line and update offsets. */
-		if (mapprint(&map, curoff + 1, lineend - curoff - 1) != 0) {
+		if (mapprint(mip, curoff + 1, lineend - curoff - 1) != 0) {
 			ierr();
 			return;
 		}
@@ -165,12 +166,26 @@ r_reg(FILE *fp, enum STYLE style, off_t off, struct stat *sbp)
 			break;
 		}
 	}
-	if (curoff < 0 && mapprint(&map, 0, lineend) != 0) {
+	if (curoff < 0 && mapprint(mip, 0, lineend) != 0)
 		ierr();
-		return;
-	}
-	if (map.start != NULL && munmap(map.start, map.maplen))
-		ierr();
+}
+
+static void
+r_reg(FILE *fp, enum STYLE style, off_t off, struct stat *sbp)
+{
+	struct mapinfo map = { 0 };
+
+	/* A failed write ends the thread, not the process. */
+	pthread_cleanup_push(mapfree, &map);
+	r_reg_window(fp, style, off, sbp, &map);
+	pthread_cleanup_pop(1);
+}
+
+static void
+mapfree(void *arg)
+{
+
+	free(((struct mapinfo *)arg)->start);
 }
 
 typedef struct bf {
@@ -181,7 +196,7 @@ typedef struct bf {
 } BF;
 
 /*
- * r_buf -- display a non-regular file in reverse order by line.
+ * r_buf_list -- display a non-regular file in reverse order by line.
  *
  * This is the function that saves the entire input, storing the data in a
  * doubly linked list of buffers and then displays them in reverse order.
@@ -191,7 +206,7 @@ typedef struct bf {
  * user warned).
  */
 static void
-r_buf(FILE *fp)
+r_buf_list(FILE *fp, BF **list)
 {
 	BF *mark, *tl, *tr;
 	int ch, len, llen;
@@ -219,6 +234,7 @@ r_buf(FILE *fp)
 		} else {
 			mark = tl;
 			mark->next = mark->prev = mark;
+			*list = mark;
 		}
 
 		/* Fill the block with input data. */
@@ -285,4 +301,30 @@ r_buf(FILE *fp)
 		WR(tl->l, tl->len);
 		tl->len = 0;
 	}
+}
+
+static void
+r_buf_free(void *arg)
+{
+	BF *tl, *next, *list = *(BF **)arg;
+
+	if (list == NULL)
+		return;
+	list->prev->next = NULL;	/* open the ring */
+	for (tl = list; tl != NULL; tl = next) {
+		next = tl->next;
+		free(tl->l);
+		free(tl);
+	}
+}
+
+static void
+r_buf(FILE *fp)
+{
+	BF *list = NULL;
+
+	/* A failed write ends the thread, not the process. */
+	pthread_cleanup_push(r_buf_free, &list);
+	r_buf_list(fp, &list);
+	pthread_cleanup_pop(1);
 }

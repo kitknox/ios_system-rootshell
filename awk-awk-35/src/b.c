@@ -408,6 +408,9 @@ wchar_t wcquoted(const wchar_t **pp)	/* pick up next character after a \\ */
 				n = 8 * n + *p++ - '0';
 		}
 		c = n;
+	} else if (c == '\0') {	/* trailing backslash stands for itself */
+		p--;
+		c = '\\';
 	} /* else */
 		/* c = c; */
 	*pp = p;
@@ -464,6 +467,9 @@ int quoted(const uschar **pp)	/* pick up next single byte character after a \\ *
 				n = 8 * n + *p++ - '0';
 		}
 		c = n;
+	} else if (c == '\0') {	/* trailing backslash stands for itself */
+		p--;
+		c = '\\';
 	} /* else */
 		/* c = c; */
 	*pp = p;

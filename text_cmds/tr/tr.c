@@ -68,14 +68,20 @@ static const char sccsid[] = "@(#)tr.c	8.2 (Berkeley) 5/4/95";
 static struct cset *setup(char *, STR *, int, int);
 static void usage(void);
 
+// Splay trees built from ordered input are as deep as they are large.
+// Rotate left children up instead of recursing.
 static void csnode_free(struct csnode *c) {
-    if (c == NULL) return;
-    
-    struct csnode* left = c->csn_left;
-    struct csnode* right = c->csn_right;
-    free(c); c = NULL;
-    csnode_free(left); left = NULL;
-    csnode_free(right); right = NULL;
+    while (c) {
+        struct csnode* next = c->csn_left;
+        if (next) {
+            c->csn_left = next->csn_right;
+            next->csn_right = c;
+        } else {
+            next = c->csn_right;
+            free(c);
+        }
+        c = next;
+    }
 }
 
 static void cset_free(struct cset *t)
@@ -91,13 +97,17 @@ static void cset_free(struct cset *t)
 }
 
 static void cmapnode_free(struct cmapnode *c) {
-    if (c == NULL) return;
-    
-    struct cmapnode* left = c->cmn_left;
-    struct cmapnode* right = c->cmn_right;
-    free(c); c = NULL;
-    cmapnode_free(left); left = NULL;
-    cmapnode_free(right); right = NULL;
+    while (c) {
+        struct cmapnode* next = c->cmn_left;
+        if (next) {
+            c->cmn_left = next->cmn_right;
+            next->cmn_right = c;
+        } else {
+            next = c->cmn_right;
+            free(c);
+        }
+        c = next;
+    }
 }
 
 static void cmap_free(struct cmap *m)

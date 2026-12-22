@@ -183,23 +183,28 @@ Array *makesymtab(int n)	/* make a new symbol table */
 }
 
 // iOS additions: clean up symbol tables
-void clearsymtab(Array* table) {
-    free(table->tab);
-    table->tab = 0;
-    table->size = 0;
-    table->nelem = 0;
-}
-
 void clearsymboltables() {
-    clearsymtab(ENVtab);
-    clearsymtab(ARGVtab);
-    clearsymtab(symtab);
-    xfree(ARGVtab);
-    xfree(ENVtab);
+    Cell *cp, *next;
+
+    if (symtab == NULL) return;
+    for (int i = 0; i < symtab->size; i++) {
+        for (cp = symtab->tab[i]; cp != NULL; cp = next) {
+            next = cp->cnext;
+            if (cp == symtabloc) {
+                // SYMTAB is this table.
+            } else if (isarr(cp)) {
+                freesymtab(cp); // includes ARGV and ENVIRON
+            } else if (freeable(cp)) {
+                xfree(cp->sval);
+            }
+            xfree(cp->nval);
+            free(cp);
+        }
+    }
+    free(symtab->tab);
     xfree(symtab);
     ARGVtab = NULL;
     ENVtab = NULL;
-    symtab = NULL;
 }
 
 
@@ -229,6 +234,33 @@ int insymtab(Cell *ap, Cell *needle)	/* Determines if needle is in the symbol ta
 	return 0;
 }
 
+static void freecell(Cell *p)	/* free an array element */
+{
+	if (p->pins > 0) {
+		p->dead = true;
+		return;
+	}
+	if (freeable(p))
+		xfree(p->sval);
+	xfree(p->nval);
+	free(p);
+}
+
+/*
+ * An expression that holds a cell while it evaluates another one must pin it.
+ * The other expression can call a function that deletes the element.
+ */
+void pin(Cell *p)
+{
+	p->pins++;
+}
+
+void unpin(Cell *p)
+{
+	if (--p->pins == 0 && p->dead)
+		freecell(p);
+}
+
 void freesymtab(Cell *ap)	/* free a symbol table */
 {
 	Cell *cp, *temp;
@@ -242,11 +274,8 @@ void freesymtab(Cell *ap)	/* free a symbol table */
 		return;
 	for (i = 0; i < tp->size; i++) {
 		for (cp = tp->tab[i]; cp != NULL; cp = temp) {
-			xfree(cp->nval);
-			if (freeable(cp))
-				xfree(cp->sval);
 			temp = cp->cnext;	/* avoids freeing then using */
-			free(cp);
+			freecell(cp);
 			tp->nelem--;
 		}
 		tp->tab[i] = NULL;
@@ -255,6 +284,24 @@ void freesymtab(Cell *ap)	/* free a symbol table */
 		WARNING("can't happen: inconsistent element count freeing %s", ap->nval);
 	free(tp->tab);
 	free(tp);
+}
+
+void clearelems(Cell *ap)	/* make ap an empty array, whatever it was */
+{
+	Array *tp;
+
+	if (ap == symtabloc)
+		FATAL("cannot delete SYMTAB or its elements");
+	tp = makesymtab(NSYMTAB);
+	if (isarr(ap)) {
+		if ((Array *) ap->sval == ARGVtab)
+			ARGVtab = tp;	/* getargv() still reads it */
+		freesymtab(ap);
+	} else if (freeable(ap))
+		xfree(ap->sval);
+	ap->tval &= ~(STR|NUM|DONTFREE);
+	ap->tval |= ARR;
+	ap->sval = (char *) tp;
 }
 
 void freeelem(Cell *ap, const char *s)	/* free elem s from ap (i.e., ap["s"] */
@@ -271,10 +318,7 @@ void freeelem(Cell *ap, const char *s)	/* free elem s from ap (i.e., ap["s"] */
 				tp->tab[h] = p->cnext;
 			else			/* middle somewhere */
 				prev->cnext = p->cnext;
-			if (freeable(p))
-				xfree(p->sval);
-			free(p->nval);
-			free(p);
+			freecell(p);
 			tp->nelem--;
 			return;
 		}
@@ -299,6 +343,8 @@ Cell *setsymtab(const char *n, const char *s, Awkfloat f, unsigned t, Array *tp)
 	p->tval = t;
 	p->csub = CUNK;
 	p->ctype = OCELL;
+	p->pins = 0;
+	p->dead = false;
 	tp->nelem++;
 	if (tp->nelem > FULLTAB * tp->size)
 		rehash(tp);

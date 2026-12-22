@@ -2985,7 +2985,7 @@ configureStreams:
     if (params->stderr == NULL) params->stderr = thread_stderr;
     IOS_TRACE(@"After files parsing, stdout %x stderr %x \n", params->stdout,  params->stderr);
     int argc = 0;
-    size_t capacity = 2; // first word and NULL sentinel
+    size_t capacity = 3; // first word, the split in alias name=value and NULL sentinel
     if (literalArgv) {
         while (literalArgv[argc]) argc++;
         capacity = argc + 1;
@@ -3458,6 +3458,8 @@ configureStreams:
             pthread_t cmd_thread;
             pthread_attr_t attr;
             pthread_attr_init(&attr);
+            // Commands expect the 8 MB of a process main thread, not 512 KB.
+            pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
             if (!mainCommand && !waitForWorker)
                 pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 

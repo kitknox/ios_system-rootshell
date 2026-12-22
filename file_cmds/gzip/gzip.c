@@ -1421,6 +1421,9 @@ file_compress(char *file, char *outfile, size_t outsize, const char **pending)
 #endif
 }
 
+/* Descriptors file_uncompress() owns, or -1. */
+static __thread int uncompress_fds[2] = { -1, -1 };
+
 /* uncompress the given file and remove the original */
 static off_t
 file_uncompress(char *file, char *outfile, size_t outsize, const char **pending)
@@ -1444,6 +1447,7 @@ file_uncompress(char *file, char *outfile, size_t outsize, const char **pending)
 		maybe_warn("can't open %s", file);
 		goto lose;
 	}
+	uncompress_fds[0] = fd;
 
 	strlcpy(outfile, file, outsize);
 	if (check_suffix(outfile, 1) == NULL && !(cflag || lflag)) {
@@ -1549,6 +1553,7 @@ file_uncompress(char *file, char *outfile, size_t outsize, const char **pending)
 			maybe_warn("can't open %s", outfile);
 			goto lose;
 		}
+		uncompress_fds[1] = zfd;
 #ifndef SMALL
 		*pending = outfile;
 #endif
@@ -1639,6 +1644,7 @@ file_uncompress(char *file, char *outfile, size_t outsize, const char **pending)
 	default:
 		if (lflag) {
 			print_list(fd, isb.st_size, outfile, isb.st_mtime);
+			uncompress_fds[0] = -1;
 			close(fd);
 			return -1;	/* XXX */
 		}
@@ -1647,6 +1653,7 @@ file_uncompress(char *file, char *outfile, size_t outsize, const char **pending)
 		break;
 	}
 
+	uncompress_fds[0] = uncompress_fds[1] = -1;
 	if (close(fd) != 0)
 		maybe_warn("couldn't close input");
 	if (zfd != fileno(thread_stdout) && close(zfd) != 0)
@@ -1702,6 +1709,7 @@ file_uncompress(char *file, char *outfile, size_t outsize, const char **pending)
     unexpected_EOF:
 	maybe_warnx("%s: unexpected end of file", file);
     lose:
+	uncompress_fds[0] = uncompress_fds[1] = -1;
 	if (fd != -1)
 		close(fd);
 	if (zfd != -1 && zfd != fileno(thread_stdout))
@@ -1977,6 +1985,17 @@ discard_partial_output(void *arg)
 		unlink(path);
 }
 
+/* maybe_err() ends the thread, not the process, and skips the close calls. */
+static void
+close_uncompress_fds(void *unused)
+{
+	for (int i = 0; i < 2; i++) {
+		if (uncompress_fds[i] != -1)
+			close(uncompress_fds[i]);
+		uncompress_fds[i] = -1;
+	}
+}
+
 /* compress/decompress a file */
 static void
 handle_file(char *file, struct stat *sbp)
@@ -1988,7 +2007,9 @@ handle_file(char *file, struct stat *sbp)
 	infile = file;
 	if (dflag) {
 		pthread_cleanup_push(discard_partial_output, &pending);
+		pthread_cleanup_push(close_uncompress_fds, NULL);
 		usize = file_uncompress(file, outfile, sizeof(outfile), &pending);
+		pthread_cleanup_pop(1);
 		pthread_cleanup_pop(1);
 #ifndef SMALL
 		if (vflag && tflag)

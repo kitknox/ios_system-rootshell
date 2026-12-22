@@ -1176,6 +1176,10 @@ proceed:
 			fprintf(thread_stdout, "%c", getc(f1));
 		for (walk = group_format; *walk != '\0'; walk++) {
 			if (*walk == '%') {
+				if (walk[1] == '\0') {
+					fprintf(thread_stdout, "%%");
+					continue;
+				}
 				walk++;
 				switch (*walk) {
 				case '<':

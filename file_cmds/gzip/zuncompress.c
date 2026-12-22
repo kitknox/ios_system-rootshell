@@ -161,8 +161,11 @@ zuncompress(FILE *in, FILE *out, char *pre, size_t prelen,
 }
 
 static int
-zclose(void *zs)
+zclose(void *cookie)
 {
+	struct s_zstate *zs = cookie;
+
+	fclose(zs->zs_fp);
 	free(zs);
 	/* We leave the caller to close the fd passed to zdopen() */
 	return 0;
@@ -194,7 +197,9 @@ zdopen(int fd)
 	 * Layering compress on top of stdio in order to provide buffering,
 	 * and ensure that reads and write work with the data specified.
 	 */
-	if ((zs->zs_fp = fdopen(fd, "r")) == NULL) {
+	if ((fd = dup(fd)) == -1 || (zs->zs_fp = fdopen(fd, "r")) == NULL) {
+		if (fd != -1)
+			close(fd);
 		free(zs);
 		return NULL;
 	}
@@ -238,6 +243,7 @@ zread(void *cookie, char *rbp, int num)
 	if (fread(header + i, 1, sizeof(header) - i, zs->zs_fp) !=
 		  sizeof(header) - i ||
 	    memcmp(header, magic_header, sizeof(magic_header)) != 0) {
+		zs->zs_state = S_EOF;	/* stdio can read again after an error */
 		errno = EFTYPE;
 		return (-1);
 	}
@@ -247,6 +253,7 @@ zread(void *cookie, char *rbp, int num)
 	zs->zs_maxbits &= BIT_MASK;
 	zs->zs_maxmaxcode = 1L << zs->zs_maxbits;
 	if (zs->zs_maxbits > BITS || zs->zs_maxbits < 12) {
+		zs->zs_state = S_EOF;	/* stdio can read again after an error */
 		errno = EFTYPE;
 		return (-1);
 	}
@@ -279,6 +286,7 @@ zread(void *cookie, char *rbp, int num)
 			if (zs->u.r.zs_code > zs->zs_free_ent ||
 			    zs->u.r.zs_oldcode == -1) {
 				/* Bad stream. */
+				zs->zs_state = S_EOF;
 				errno = EINVAL;
 				return (-1);
 			}
@@ -387,8 +395,9 @@ getcode(struct s_zstate *zs)
 		bits -= 8;
 	}
 
-	/* High order bits. */
-	gcode |= (*bp & rmask[bits]) << r_off;
+	/* High order bits. The code can end at the last byte of the buffer. */
+	if (bits > 0)
+		gcode |= (*bp & rmask[bits]) << r_off;
 	zs->u.r.zs_roffset += zs->zs_n_bits;
 
 	return (gcode);

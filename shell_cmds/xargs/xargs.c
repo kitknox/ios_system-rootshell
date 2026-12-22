@@ -59,6 +59,7 @@ __FBSDID("$FreeBSD: src/usr.bin/xargs/xargs.c,v 1.57 2005/02/27 02:01:31 gad Exp
 #include <langinfo.h>
 #include <locale.h>
 #include <paths.h>
+#include <pthread.h>
 #include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,20 +94,47 @@ static __thread int last_was_blank = 0;
 static char echo[] = _PATH_ECHO;
 static __thread char **av, **bxp, **ep, **endxp, **xp;
 static __thread char *argp, *bbp, *ebp, *inpline, *p, *replstr;
-static const char *eofstr;
+static __thread const char *eofstr;	/* points into this command's argv */
 static __thread int count, insingle, indouble, oflag, pflag, tflag, Rflag, rval, zflag;
 static __thread int cnt, Iflag, jfound, Lflag, wasquoted, xflag;
 static __thread int curprocs, maxprocs;
-static size_t pad9314053;
+static __thread size_t pad9314053;
 
 static __thread volatile int childerr;
 
 extern char **environ;
 
+static int	xargs(int, char *[]);
+
+static void
+cleanup(void *unused)
+{
+
+	free(av);
+	free(bbp);
+	free(inpline);
+	av = NULL;
+	bbp = inpline = NULL;
+}
+
 int
 xargs_main(int argc, char *argv[])
 {
-	long arg_max;
+	int status;
+
+	/* exit() ends the thread, not the process. */
+	av = NULL;
+	bbp = inpline = NULL;
+	pthread_cleanup_push(cleanup, NULL);
+	status = xargs(argc, argv);
+	pthread_cleanup_pop(1);
+	return (status);
+}
+
+static int
+xargs(int argc, char *argv[])
+{
+	long arg_max, count_arg;
 	int ch, Jflag, nflag, nline;
 	size_t nargs;
 	size_t linelen;
@@ -206,8 +234,11 @@ xargs_main(int argc, char *argv[])
 			break;
 		case 'n':
 			nflag = 1;
-			if ((nargs = strtol(optarg, NULL, 10)) <= 0)
+			count_arg = strtol(optarg, &endptr, 10);
+			if (endptr == optarg || *endptr != '\0' || count_arg <= 0)
 				errx(1, "illegal argument count");
+			/* No command line holds more arguments than bytes. */
+			nargs = MIN(count_arg, ARG_MAX);
 			if (COMPAT_MODE("bin/xargs", "Unix2003")) {
 				Lflag = 0; /* Override */
 			}
@@ -370,8 +401,10 @@ parse_input(int argc, char *argv[])
 arg1:		if (insingle || indouble)
 			errx(1, "unterminated quote");
 arg2:
+		/* The argument at argp is not terminated yet. */
 		foundeof = *eofstr != '\0' &&
-		    strcmp(argp, eofstr) == 0;
+		    (size_t)(p - argp) == strlen(eofstr) &&
+		    memcmp(argp, eofstr, p - argp) == 0;
 
 #ifdef __APPLE__
 		/* 6591323: -I specifies that it processes the entire line,
@@ -490,7 +523,7 @@ addch:		if (p < ebp) {
 		prerun(argc, av);
 		xp = bxp;
 		cnt = ebp - argp;
-		memcpy(bbp, argp, (size_t)cnt);
+		memmove(bbp, argp, (size_t)cnt);
 		p = (argp = bbp) + cnt;
 		*p++ = ch;
 		break;
@@ -567,8 +600,8 @@ prerun(int argc, char *argv[])
 	/*
 	 * Walk from the tail to the head, free along the way.
 	 */
-	for (; tmp2 != tmp; tmp--)
-		free(*tmp);
+	while (tmp != tmp2)
+		free(*--tmp);
 	/*
 	 * Now free the list itself.
 	 */
@@ -631,7 +664,8 @@ exec:
 #if !TARGET_OS_IPHONE
 			if ((fd = open(_PATH_TTY, O_RDONLY)) == -1)
 #else
-            if ((fd = ios_getstdin()) == -1) 
+            // The child closes this descriptor. xargs still reads its own.
+            if ((fd = dup(ios_getstdin())) == -1)
 #endif
             err(1, "can't open /dev/tty");
 		} else {

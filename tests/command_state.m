@@ -594,9 +594,326 @@ static void cancellationTests(void) {
     printf("Pending batch cancellation and timed wait passed (%.1f ms)\n", elapsed / 1e6);
 }
 
+static NSString *awkResult(NSString *program) {
+    put(@"program.awk", program);
+    return run(@"awk -f program.awk");
+}
+
+static void memorySafetyTests(void) {
+    put(@"overlap", @"foobar\n");
+    #define MARK(text) @"\33[01;31m\33[K" text @"\33[m\33[K"
+    expect(@"grep --color=always -e foobar -e foo overlap", MARK(@"foobar") @"\n");
+    expect(@"grep --color=always -e foo -e foobar overlap", MARK(@"foobar") @"\n");
+    expect(@"grep --color=always -e bar -e foo overlap", MARK(@"foo") MARK(@"bar") @"\n");
+    expect(@"grep -o -e bar -e oba -e foo overlap", @"foo\nbar\n");
+    expect(@"grep -c -e foobar -e foo overlap", @"1\n");
+    put(@"words", @"xfoo foo-bar foo\nxfoo\nfoo\n");
+    expect(@"grep -ow -e foo -e bar words", @"foo\nbar\nfoo\nfoo\n");
+    expect(@"grep -cw foo words", @"2\n");
+    expect(@"grep -vw foo words", @"xfoo\n");
+    expect(@"grep -x -e fo -e foo words", @"foo\n");
+    expect(@"grep -v -e bar -e nothing words", @"xfoo\nfoo\n");
+    put(@"accents", @"\u00e9foo foo\u00e9 foo\n");
+    expect(@"grep -ow foo accents", @"foo\n");
+
+    put(@"empties", @"xb\n");
+    expect(@"grep -o -e 'a*' -e b empties", @"b\n");
+    expect(@"grep -o 'b*' empties", @"b\n");
+    expect(@"grep -o 'a*' empties", @"");
+    expect(@"grep -o -e '' -e b empties", @"b\n");
+    expect(@"grep -o -e b -e '' empties", @"b\n");
+    expect(@"grep -c 'a*' empties", @"1\n");
+    expect(@"grep -o '^b*' empties", @"");
+    expect(@"grep 'a*' empties", @"xb\n");
+    execute(@"grep -v 'a*' empties", NO);
+    expect(@"grep --color=always -e 'a*' -e b empties", @"x" MARK(@"b") @"\n");
+    put(@"repeat", @"xfoo-foo-foo\n\u00e9\u00e9a a\n");
+    expect(@"grep -w foo-foo repeat", @"xfoo-foo-foo\n");
+    expect(@"grep -ow foo-foo repeat", @"foo-foo\n");
+    expect(@"grep -ow a repeat", @"a\n");
+    expect(@"grep -o 'a*' repeat", @"a\na\n");
+    execute(@"grep -w oo-foo-foo repeat", NO);
+    // Neither empty matches nor rejected words may rescan the whole line.
+    put(@"wide", [[@"" stringByPaddingToLength:200000 withString:@"x" startingAtIndex:0] stringByAppendingString:@" end\n"]);
+    expect(@"grep -o -e 'a*' -e end wide", @"end\n");
+    expect(@"grep -ow -e 'x*y' -e x -e end wide", @"end\n");
+
+    for (int i = 0; i < 200; ++i) run(@"alias ll=ls -la");
+    run(@"unalias ll");
+
+    expect(@"awk 'BEGIN { for (i = 0; i < 390; i++) a[i] = i; for (k in a) { n++; for (j = 0; j < 390; j++) if (j != k) delete a[j] } print n, length(a) }'",
+           @"1 1\n");
+    expect(@"awk 'BEGIN { for (i = 0; i < 500; i++) a[i] = i; for (k in a) { n++; delete a[k] } print n, length(a) }'",
+           @"500 0\n");
+    expect(@"awk 'BEGIN { a[1]; a[2]; for (k in a) { delete a; n++ } print n }'", @"1\n");
+    expect(@"awk 'BEGIN { a[1]; a[2]; for (k in a) { split(\"\", a); n++ } print n }'", @"1\n");
+    expect(@"awk 'BEGIN { a[1]; for (k in a) for (i = 0; i < 500; i++) a[i]; print length(a) }'", @"500\n");
+    expect(@"awk 'function f(a, k) { for (k in a) return k } BEGIN { a[7]; print f(a); for (k in a) break; print k }'",
+           @"7\n7\n");
+    expect(@"awk 'BEGIN { for (k in none) n++; print n + 0 }'", @"0\n");
+    expect(@"awk -safe 'BEGIN { print 1 }'", @"1\n");
+    expect(@"awk 'BEGIN { delete ARGV; delete ENVIRON; print 1 }'", @"1\n");
+    expect(@"awk 'BEGIN { split(\"a b\", ARGV); split(\"c d\", ENVIRON); print ARGV[2] ENVIRON[1] }'", @"bc\n");
+    execute(@"awk 'function f(p) { split(\"a b\", p); print p \"\" } BEGIN { f(x) }'", NO);
+    execute(@"awk 'function f(p) { split(\"a b\", p); p = 1 } BEGIN { f() }'", NO);
+    execute(@"awk 'function f(p) { split(\"a b\", p); return p + 1 } BEGIN { f(3) }'", NO);
+    expect(@"awk 'function f(p) { split(\"a b\", p); return p[2] } BEGIN { print f(x), x[1] }'", @"b a\n");
+    assert([awkResult(@"function f(n) { return n ? 1 + f(n - 1) : 0 }\nBEGIN { print f(1000) }\n") isEqualToString:@"1000\n"]);
+    execute(@"awk 'function f(n) { if (n >= 0) { return 1 + f(n + 1) } } BEGIN { f(0) }'", NO);
+
+    // The last line used to be followed by whatever the buffer held before.
+    for (int extra = 0; extra < 3; ++extra) {
+        NSMutableString *text = [NSMutableString string];
+        while (text.length < 4090) [text appendString:@"abcdefghi\n"];
+        [text appendString:[@"" stringByPaddingToLength:4096 * (extra + 1) - text.length withString:@"z" startingAtIndex:0]];
+        put(@"exact", text);
+        expect(@"sort exact", [text stringByAppendingString:@"\n"]);
+        expect(@"sort -o exact exact", @"");
+        assert([readFile(@"exact") isEqualToString:[text stringByAppendingString:@"\n"]]);
+    }
+
+    NSMutableString *set = [NSMutableString string];
+    for (unichar ch = 0x4e00; ch < 0x9e00; ch += 2) [set appendFormat:@"%C", ch];
+    put(@"cjk", @"a\u4e00b\u9dfec\n");
+    expect([NSString stringWithFormat:@"cat cjk | tr -d %@", set], @"abc\n");
+    expect([NSString stringWithFormat:@"cat cjk | tr %@ x", set], @"axbxc\n");
+
+    for (NSString *top in @[@"deep1", @"deep2"]) {
+        NSString *dir = [path(top) stringByAppendingString:[@"" stringByPaddingToLength:800 withString:@"/d" startingAtIndex:0]];
+        assert([NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL]);
+        assert([top writeToFile:[dir stringByAppendingPathComponent:@"f"] atomically:NO encoding:NSUTF8StringEncoding error:NULL]);
+    }
+    assert([execute(@"diff -r deep1 deep2", NO) containsString:@"-r deep1/d/"]);
+    execute(@"diff --tabsize 4 overlap words", NO);
+    expect(@"diff --tabsize 4 overlap overlap", @"");
+    expect(@"diff --tabsize=4 overlap overlap", @"");
+    execute(@"diff overlap overlap --tabsize", NO);
+    puts("Memory safety regressions passed");
+}
+
+static void tailTests(void) {
+    NSMutableString *text = [NSMutableString string], *reversed = [NSMutableString string];
+    for (int i = 0; i < 60000; ++i) [text appendFormat:@"line %d\n", i];
+    for (int i = 60000; i-- > 0;) [reversed appendFormat:@"line %d\n", i];
+    put(@"log", text);
+    expect(@"tail -r log", reversed);
+    expect(@"tail -r -n 2 log", @"line 59999\nline 59998\n");
+    expect(@"tail -r -c 7 log", @" 59999\n");
+    NSString *longLine = [@"" stringByPaddingToLength:300000 withString:@"y" startingAtIndex:0];
+    put(@"long", [NSString stringWithFormat:@"a\n%@\nb", longLine]);
+    expect(@"tail -r long", [NSString stringWithFormat:@"b%@\na\n", longLine]);
+
+    // Truncate the log while a full pipe holds tail in the middle of it.
+    int fds[2];
+    assert(!pipe(fds));
+    FILE *out = fdopen(fds[1], "w");
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block int status = 0;
+    [NSThread detachNewThreadWithBlock:^{
+        ios_switchSession(&A);
+        ios_setStreams(stdin, out, stderr);
+        status = ios_system("tail -r log");
+        ios_setStreams(stdin, stdout, stderr);
+        fclose(out);
+        dispatch_semaphore_signal(done);
+    }];
+    usleep(500000);
+    assert(!truncate(path(@"log").fileSystemRepresentation, 0));
+    char buffer[8192];
+    while (read(fds[0], buffer, sizeof(buffer)) > 0) {}
+    close(fds[0]);
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    assert(status == 1);
+    puts("Reverse tail passed");
+}
+
+static void putBytes(NSString *name, const void *bytes, size_t length) {
+    assert([[NSData dataWithBytes:bytes length:length] writeToFile:path(name) atomically:NO]);
+}
+
+static void staleValueTests(void) {
+    put(@"arg1", @"one\n");
+    expect(@"awk '{ ARGV[1] = \"changed value\"; delete ARGV[1]; print FILENAME }' arg1", @"arg1\n");
+    expect(@"awk '{ FILENAME = \"x\"; print FILENAME }' arg1", @"x\n");
+    NSString *change = @"function h() { s = \"a replacement long enough to need another block\"; return \"b\" }\n";
+    #define CHANGE(body) [change stringByAppendingString:@"BEGIN { s = \"abc\" \"%s\"; " body @" }\n"]
+    assert([awkResult(CHANGE(@"printf s, h()")) isEqualToString:@"abcb"]);
+    assert([awkResult(CHANGE(@"print sprintf(s, h())")) isEqualToString:@"abcb\n"]);
+    awkResult(CHANGE(@"print index(s, h())"));
+    awkResult(CHANGE(@"print match(s, h())"));
+    awkResult(CHANGE(@"print s ~ h()"));
+    awkResult(CHANGE(@"print sub(/a/, h(), s)"));
+    awkResult(CHANGE(@"print gsub(h(), \"x\", s)"));
+    assert([awkResult(@"BEGIN { s = \"a\\\\\"; print (\"xa\\\\\" ~ s), (\"a\" ~ s) }\n") isEqualToString:@"1 0\n"]);
+    execute(@"awk 'BEGIN { split(\"a\", SYMTAB) }'", NO);
+
+    // Delete an element while an outer expression still holds it.
+    #define DELETED(body) [@"function f() { delete a[1]; return \"b\" }\nBEGIN { a[1] = \"abc\"; " stringByAppendingString:body @" }\n"]
+    #define EXPECT_DELETED(body, result) assert([awkResult(DELETED(body)) isEqualToString:result])
+    EXPECT_DELETED(@"print index(a[1], f()), length(a)", @"2 0\n");
+    EXPECT_DELETED(@"print match(a[1], f())", @"2\n");
+    EXPECT_DELETED(@"print a[1] ~ f()", @"1\n");
+    EXPECT_DELETED(@"print (a[1] < f())", @"1\n");
+    EXPECT_DELETED(@"print a[1] f()", @"abcb\n");
+    EXPECT_DELETED(@"print substr(a[1], 2, f() ? 1 : 0)", @"b\n");
+    EXPECT_DELETED(@"print substr(\"xyz\", a[1] + 2, 1 + (f() == \"c\"))", @"y\n");
+    EXPECT_DELETED(@"print sub(/b/, f(), a[1]), length(a)", @"1 0\n");
+    EXPECT_DELETED(@"print gsub(f(), \"x\", a[1]), length(a)", @"1 0\n");
+    EXPECT_DELETED(@"print sub(a[1], f(), $0)", @"0\n");
+    EXPECT_DELETED(@"print atan2(a[1], f() == \"b\")", @"0\n");
+    EXPECT_DELETED(@"b[f()] = a[1]; print b[\"b\"]", @"abc\n");
+    EXPECT_DELETED(@"a[1] = f(); print a[1]", @"b\n");
+    assert([awkResult(@"function g(p) { delete a; p = 1; return p }\nBEGIN { a[1] = 5; print g(a[1]), length(a) }\n") isEqualToString:@"1 0\n"]);
+    assert([awkResult(@"function g(p) { p[1] = 1; return 5 }\nBEGIN { print g(\"a\" \"b\") }\n") isEqualToString:@"5\n"]);
+    assert([awkResult(@"function g(p) { p[1] = 7 }\nBEGIN { g(x); print x[1] }\n") isEqualToString:@"7\n"]);
+    puts("Values changed during evaluation passed");
+}
+
+static void malformedInputTests(void) {
+    expect(@"echo 'a[b' | tr '[' '('", @"a(b\n");
+    expect(@"echo 'a[b' | tr -d '['", @"ab\n");
+    put(@"left", @"a\n");
+    put(@"right", @"b\n");
+    NSString *format = execute(@"diff '--changed-group-format=100%' left right", NO);
+    assert([format hasPrefix:@"100%"]);
+
+    // The first code must be a literal. 0x12c is not in the table yet.
+    unsigned char crafted[300] = { 0x1f, 0x9d, 0x90, 0x2c, 0xff };
+    memset(crafted + 5, 0xa5, sizeof(crafted) - 5);
+    putBytes(@"bad.Z", crafted, sizeof(crafted));
+    execute(@"uncompress bad.Z", NO);
+    execute(@"gzip -dc bad.Z", NO);
+    crafted[2] = 0xff;
+    putBytes(@"bits.Z", crafted, sizeof(crafted));
+    execute(@"uncompress bits.Z", NO);
+    // A good start followed by an undefined code.
+    const unsigned char late[] = { 0x1f, 0x9d, 0x90, 0x61, 0xc4, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    putBytes(@"late.Z", late, sizeof(late));
+    execute(@"uncompress late.Z", NO);
+    NSMutableString *text = [NSMutableString string];
+    for (int i = 0; i < 60000; ++i) [text appendFormat:@"line %d\n", i * 7919 % 60000];
+    put(@"round", text);
+    expect(@"compress round", @"");
+    assert(!readFile(@"round"));
+    expect(@"gzip -dc round.Z", text);
+    expect(@"uncompress round.Z", @"");
+    assert([readFile(@"round") isEqualToString:text]);
+
+    // pack(1): 1 = a, 00 = b, 01 = end of file
+    unsigned char packed[] = { 0x1f, 0x1e, 0, 0, 0, 3, 2, 1, 0, 'a', 'b', 0x94 };
+    putBytes(@"good.z", packed, sizeof(packed));
+    expect(@"gzip -dc good.z", @"aba");
+    packed[5] = 9; // the end marker arrives early
+    putBytes(@"early.z", packed, sizeof(packed));
+    execute(@"gzip -dc early.z", NO);
+    putBytes(@"short.z", packed, 5);
+    execute(@"gzip -dc short.z", NO);
+    packed[6] = 200;
+    putBytes(@"depth.z", packed, sizeof(packed));
+    execute(@"gzip -dc depth.z", NO);
+    puts("Malformed input passed");
+}
+
+static void xargsTests(void) {
+    put(@"items", @"one two three\n");
+    expect(@"cat items | xargs echo", @"one two three\n");
+    expect(@"cat items | xargs -n 1 echo", @"one\ntwo\nthree\n");
+    expect(@"cat items | xargs -n 9223372036854775807 echo", @"one two three\n");
+    for (NSString *n in @[@"-1", @"0", @"-9223372036854775808", @"x", @"5x"])
+        execute([NSString stringWithFormat:@"cat items | xargs -n %@ echo", n], NO);
+    expect(@"cat items | xargs -I {} echo a {} b", @"a one two three b\n");
+    expect(@"cat items | xargs -J % echo a % b", @"a one two three b\n");
+    expect(@"cat items | xargs -E two echo", @"one\n");
+    expect(@"cat items | xargs -E tw echo", @"one two three\n");
+    expect(@"cat items | xargs -s 12 echo", @"one\ntwo\nthree\n");
+    execute(@"cat items | xargs nosuchcommand", NO);
+
+    // The end marker used to be shared between concurrent invocations.
+    dispatch_group_t group = dispatch_group_create();
+    __block _Atomic int failures = 0;
+    static char keys[4];
+    for (int t = 0; t < 4; ++t) {
+        dispatch_group_enter(group);
+        [NSThread detachNewThreadWithBlock:^{
+            ios_switchSession(&keys[t]);
+            ios_setDirectoryURL([NSURL fileURLWithPath:root]);
+            const char *command = t % 2 ? "cat items | xargs -E three echo" : "cat items | xargs -E two echo";
+            const char *expected = t % 2 ? "one two\n" : "one\n";
+            for (int i = 0; i < 100; ++i) {
+                FILE *out = tmpfile();
+                ios_setStreams(stdin, out, stderr);
+                ios_system(command);
+                ios_setStreams(stdin, stdout, stderr);
+                rewind(out);
+                char line[64] = "";
+                if (!fgets(line, sizeof(line), out) || strcmp(line, expected)) ++failures;
+                fclose(out);
+            }
+            dispatch_group_leave(group);
+        }];
+    }
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    assert(failures == 0);
+    puts("xargs limits and concurrent end markers passed");
+}
+
+static void leakTests(void) {
+    NSMutableString *text = [NSMutableString string];
+    while (text.length < 8 << 20) [text appendString:@"some line of text\n"];
+    put(@"text", text);
+    // The header allocates the decoder. The first block is then invalid.
+    putBytes(@"corrupt.bz2", "BZh9not a block header", 22);
+    putBytes(@"corrupt.xz", "\xfd" "7zXZ\0not a stream header", 25);
+    struct { const char *command; int rounds; } cases[] = {
+        { "awk '{ print; exit }' text", 100 },
+        { "awk '{ nosuch(1) }' text", 20 },
+        { "awk '{ split(\"x\", a); a[1]++; exit 3 / 0 }' text", 100 },
+        { "gzip -dc early.z", 100 },
+        { "gzip -dc short.z", 100 },
+        { "gzip -dc depth.z", 100 },
+        { "awk 'BEGIN { for (i = 0; i < 50000; i++) a[i] = i; for (k in a) for (j in a) exit }'", 20 },
+        { "awk 'BEGIN { for (i = 0; i < 50000; i++) a[i] = i; for (k in a) nosuch() }'", 10 },
+        { "gzip -dc corrupt.xz", 30 },
+        { "cat text | tail -r", 10 },
+        { "awk 'BEGIN { for (i = 0; i < 50000; i++) a[i] = i }'", 20 },
+        { "gzip -dc corrupt.bz2", 30 },
+        { "cat items | xargs -n 1 echo", 50 },
+        { "cat items | xargs -I {} echo {}", 50 },
+    };
+    FILE *sink = fopen("/dev/null", "w"), *savedErr = stderr;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        @autoreleasepool {
+            ios_setStreams(stdin, sink, sink);
+            for (int j = 0; j < 3; ++j) ios_system(cases[i].command);
+            int fds = openDescriptors();
+            size_t memory = residentBytes();
+            for (int j = 0; j < cases[i].rounds; ++j) ios_system(cases[i].command);
+            int fdsAfter = openDescriptors();
+            size_t memoryAfter = residentBytes();
+            ios_setStreams(stdin, stdout, savedErr);
+            printf("%d x %s: %d -> %d descriptors, %.1f -> %.1f MiB\n", cases[i].rounds, cases[i].command,
+                   fds, fdsAfter, memory / 1048576., memoryAfter / 1048576.);
+            fflush(stdout);
+            assert(fds == fdsAfter);
+#if !__has_feature(address_sanitizer)
+            assert(memoryAfter < memory + 24 * 1024 * 1024);
+#endif
+        }
+    }
+    fclose(sink);
+    puts("Resources released after early exits and errors");
+}
+
+static void openTests(void) {
+    // No scene exists here, so the presenting block finds no window.
+    expect(@"open data", @"");
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+    puts("Open without a window passed");
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
-        alarm(120);
+        alarm(180);
         assert(argc == 2);
         char resolved[PATH_MAX];
         assert(realpath(argv[1], resolved));
@@ -615,6 +932,13 @@ int main(int argc, char **argv) {
         copies();
         resourceTests();
         dateTests();
+        memorySafetyTests();
+        tailTests();
+        staleValueTests();
+        malformedInputTests();
+        xargsTests();
+        leakTests();
+        openTests();
         startupCancellationTest(@(resolved));
         cancellationTests();
     }

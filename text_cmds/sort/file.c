@@ -760,6 +760,8 @@ file_reader_readline(struct file_reader *fr)
 				if (bsz1 == 0) {
 					if (ferror(fr->file))
 						err(2, NULL);
+					/* The last line moved to the start. */
+					fr->bsz = remsz;
 					break;
 				}
 				fr->bsz = remsz + bsz1;

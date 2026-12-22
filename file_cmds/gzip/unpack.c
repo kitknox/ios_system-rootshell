@@ -82,6 +82,7 @@ typedef struct {
 					   first symbol of each tree level */
 
 	off_t		uncompressed_size; /* Uncompressed size */
+	int		in, out;	/* Descriptors until fdopen(), then -1 */
 	FILE		*fpIn;		/* Input stream */
 	FILE		*fpOut;		/* Output stream */
 } unpack_descriptor_t;
@@ -90,21 +91,28 @@ typedef struct {
  * Release resource allocated to an unpack descriptor.
  *
  * Caller is responsible to make sure that all of these pointers are
- * initialized (in our case, they all point to valid memory block).
+ * initialized (in our case, they are NULL or point to valid memory).
  * We don't zero out pointers here because nobody else would ever
  * reference the memory block without scrubbing them.
  */
 static void
-unpack_descriptor_fini(unpack_descriptor_t *unpackd)
+unpack_descriptor_fini(void *arg)
 {
+	unpack_descriptor_t *unpackd = arg;
 
 	free(unpackd->symbolsin);
 	free(unpackd->inodesin);
 	free(unpackd->symbol);
 	free(unpackd->tree);
 
-	fclose(unpackd->fpIn);
-	fclose(unpackd->fpOut);
+	if (unpackd->in != -1)
+		close(unpackd->in);
+	if (unpackd->out != -1)
+		close(unpackd->out);
+	if (unpackd->fpIn != NULL)
+		fclose(unpackd->fpIn);
+	if (unpackd->fpOut != NULL)
+		fclose(unpackd->fpOut);
 }
 
 /*
@@ -160,6 +168,8 @@ unpack_parse_header(int in, int out, char *pre, size_t prelen, off_t *bytes_in,
 	bytesread = read(in, hdr + prelen, PACK_HEADER_LENGTH - prelen);
 	if (bytesread < 0)
 		maybe_err("Error reading pack header");
+	if ((size_t)bytesread != PACK_HEADER_LENGTH - prelen)
+		maybe_errx("File appears to be truncated");
 
 	accepted_bytes(bytes_in, PACK_HEADER_LENGTH);
 
@@ -178,8 +188,10 @@ unpack_parse_header(int in, int out, char *pre, size_t prelen, off_t *bytes_in,
 	/* Let libc take care for buffering from now on */
 	if ((unpackd->fpIn = fdopen(in, "r")) == NULL)
 		maybe_err("Can not fdopen() input stream");
+	unpackd->in = -1;
 	if ((unpackd->fpOut = fdopen(out, "w")) == NULL)
 		maybe_err("Can not fdopen() output stream");
+	unpackd->out = -1;
 
 	/* Allocate for the tables of bounds and the tree itself */
 	unpackd->inodesin =
@@ -279,13 +291,13 @@ unpack_decode(const unpack_descriptor_t *unpackd, off_t *bytes_in)
 			if (thiscode >= unpackd->inodesin[thislevel]) {
 				inlevelindex =
 				    thiscode - unpackd->inodesin[thislevel];
-				if (inlevelindex > unpackd->symbolsin[thislevel])
+				if (inlevelindex >= unpackd->symbolsin[thislevel])
 					maybe_errx("File corrupt");
 
 				thissymbol =
 				    &(unpackd->tree[thislevel][inlevelindex]);
-				if ((thissymbol == unpackd->symbol_eob) &&
-				    (bytes_out == unpackd->uncompressed_size))
+				/* EOB lies one past the symbol table. */
+				if (thissymbol == unpackd->symbol_eob)
 					goto finished;
 
 				fputc((*thissymbol), unpackd->fpOut);
@@ -310,18 +322,15 @@ finished:
 static off_t
 unpack(int in, int out, char *pre, size_t prelen, off_t *bytes_in)
 {
-	unpack_descriptor_t	unpackd;
+	unpack_descriptor_t	unpackd = { .in = -1, .out = -1 };
 
-	in = dup(in);
-	if (in == -1)
+	/* maybe_err() ends the thread, not the process. */
+	pthread_cleanup_push(unpack_descriptor_fini, &unpackd);
+	if ((unpackd.in = dup(in)) == -1 || (unpackd.out = dup(out)) == -1)
 		maybe_err("dup");
-	out = dup(out);
-	if (out == -1)
-		maybe_err("dup");
-
-	unpack_parse_header(in, out, pre, prelen, bytes_in, &unpackd);
+	unpack_parse_header(unpackd.in, unpackd.out, pre, prelen, bytes_in, &unpackd);
 	unpack_decode(&unpackd, bytes_in);
-	unpack_descriptor_fini(&unpackd);
+	pthread_cleanup_pop(1);
 
 	/* If we reached here, the unpack was successful */
 	return (unpackd.uncompressed_size);

@@ -101,6 +101,8 @@ typedef struct Cell {
 	int	 tval;		/* type info: STR|NUM|ARR|FCN|FLD|CON|DONTFREE|CONVC|CONVO */
 	char	*fmt;		/* CONVFMT/OFMT value used to convert from number */
 	struct Cell *cnext;	/* ptr to next if chained */
+	int	 pins;		/* expressions still holding this cell */
+	bool	 dead;		/* deleted while pinned; last unpin frees it */
 } Cell;
 
 typedef struct Array {		/* symbol table array */

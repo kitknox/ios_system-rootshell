@@ -174,7 +174,8 @@ int getrec(char **pbuf, int *pbufsize, bool isrecord)	/* get next input record *
 				argno++;
 				continue;
 			}
-			*FILENAME = file;
+			/* Copy: the program can change ARGV or FILENAME. */
+			setsval(lookup("FILENAME", symtab), file);
 			DPRINTF("opening file %s\n", file);
 			if (*file == '-' && *(file+1) == '\0')
 				infile = thread_stdin;
@@ -216,11 +217,16 @@ int getrec(char **pbuf, int *pbufsize, bool isrecord)	/* get next input record *
 	return 0;	/* true end of file */
 }
 
-void nextfile(void)
+void closeinput(void)
 {
 	if (infile != NULL && infile != thread_stdin)
 		fclose(infile);
 	infile = NULL;
+}
+
+void nextfile(void)
+{
+	closeinput();
 	argno++;
 }
 
@@ -646,6 +652,10 @@ void FATAL(const char *fmt, ...)
 	error();
 	if (dbg > 1)		/* core dump if serious debugging on */
 		abort();
+	closeinput();
+	freesnapshots();
+	if (compile_time == RUNNING)
+		clearsymboltables();
 	exit(2);
 }
 

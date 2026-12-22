@@ -378,10 +378,7 @@ done:
 		ierr();
 		return;
 	}
-	if (map.start != NULL && munmap(map.start, map.maplen)) {
-		ierr();
-		return;
-	}
+	free(map.start);
 #endif
 }
 

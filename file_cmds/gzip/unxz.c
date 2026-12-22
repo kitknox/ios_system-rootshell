@@ -38,9 +38,9 @@ __FBSDID("$FreeBSD: src/usr.bin/gzip/unxz.c,v 1.2 2011/10/16 07:35:26 delphij Ex
 #include <lzma.h>
 
 static off_t
-unxz(int i, int o, char *pre, size_t prelen, off_t *bytes_in)
+unxz_stream(lzma_stream *strm, int i, int o, char *pre, size_t prelen,
+    off_t *bytes_in)
 {
-	lzma_stream strm = LZMA_STREAM_INIT;
 	static const int flags = LZMA_TELL_UNSUPPORTED_CHECK|LZMA_CONCATENATED;
 	lzma_ret ret;
 	lzma_action action = LZMA_RUN;
@@ -51,31 +51,31 @@ unxz(int i, int o, char *pre, size_t prelen, off_t *bytes_in)
 	if (bytes_in == NULL)
 		bytes_in = &bp;
 
-	strm.next_in = ibuf;
+	strm->next_in = ibuf;
 	memcpy(ibuf, pre, prelen);
-	strm.avail_in = read(i, ibuf + prelen, sizeof(ibuf) - prelen);
-	if (strm.avail_in == (size_t)-1)
+	strm->avail_in = read(i, ibuf + prelen, sizeof(ibuf) - prelen);
+	if (strm->avail_in == (size_t)-1)
 		maybe_err("read failed");
-	strm.avail_in += prelen;
-	*bytes_in = strm.avail_in;
+	strm->avail_in += prelen;
+	*bytes_in = strm->avail_in;
 
-	if ((ret = lzma_stream_decoder(&strm, UINT64_MAX, flags)) != LZMA_OK)
+	if ((ret = lzma_stream_decoder(strm, UINT64_MAX, flags)) != LZMA_OK)
 		maybe_errx("Can't initialize decoder (%d)", ret);
 
-	strm.next_out = NULL;
-	strm.avail_out = 0;
-	if ((ret = lzma_code(&strm, LZMA_RUN)) != LZMA_OK)
+	strm->next_out = NULL;
+	strm->avail_out = 0;
+	if ((ret = lzma_code(strm, LZMA_RUN)) != LZMA_OK)
 		maybe_errx("Can't read headers (%d)", ret);
 
 	bytes_out = 0;
-	strm.next_out = obuf;
-	strm.avail_out = sizeof(obuf);
+	strm->next_out = obuf;
+	strm->avail_out = sizeof(obuf);
 
 	for (;;) {
-		if (strm.avail_in == 0) {
-			strm.next_in = ibuf;
-			strm.avail_in = read(i, ibuf, sizeof(ibuf));
-			switch (strm.avail_in) {
+		if (strm->avail_in == 0) {
+			strm->next_in = ibuf;
+			strm->avail_in = read(i, ibuf, sizeof(ibuf));
+			switch (strm->avail_in) {
 			case (size_t)-1:
 				maybe_err("read failed");
 				/*NOTREACHED*/
@@ -83,36 +83,34 @@ unxz(int i, int o, char *pre, size_t prelen, off_t *bytes_in)
 				action = LZMA_FINISH;
 				break;
 			default:
-				*bytes_in += strm.avail_in;
+				*bytes_in += strm->avail_in;
 				break;
 			}
 		}
 
-		ret = lzma_code(&strm, action);
+		ret = lzma_code(strm, action);
 
 		// Write and check write error before checking decoder error.
 		// This way as much data as possible gets written to output
 		// even if decoder detected an error.
-		if (strm.avail_out == 0 || ret != LZMA_OK) {
-			const size_t write_size = sizeof(obuf) - strm.avail_out;
+		if (strm->avail_out == 0 || ret != LZMA_OK) {
+			const size_t write_size = sizeof(obuf) - strm->avail_out;
 
 			if (write(o, obuf, write_size) != (ssize_t)write_size)
 				maybe_err("write failed");
 
-			strm.next_out = obuf;
-			strm.avail_out = sizeof(obuf);
+			strm->next_out = obuf;
+			strm->avail_out = sizeof(obuf);
 			bytes_out += write_size;
 		}
 
 		if (ret != LZMA_OK) {
 			if (ret == LZMA_STREAM_END) {
 				// Check that there's no trailing garbage.
-				if (strm.avail_in != 0 || read(i, ibuf, 1))
+				if (strm->avail_in != 0 || read(i, ibuf, 1))
 					ret = LZMA_DATA_ERROR;
-				else {
-					lzma_end(&strm);
+				else
 					return bytes_out;
-				}
 			}
 
 			const char *msg;
@@ -150,4 +148,24 @@ unxz(int i, int o, char *pre, size_t prelen, off_t *bytes_in)
 
 		}
 	}
+}
+
+static void
+unxz_end(void *strm)
+{
+
+	lzma_end(strm);
+}
+
+static off_t
+unxz(int i, int o, char *pre, size_t prelen, off_t *bytes_in)
+{
+	lzma_stream strm = LZMA_STREAM_INIT;
+	off_t bytes_out;
+
+	/* maybe_err() ends the thread, not the process. */
+	pthread_cleanup_push(unxz_end, &strm);
+	bytes_out = unxz_stream(&strm, i, o, pre, prelen, bytes_in);
+	pthread_cleanup_pop(1);
+	return (bytes_out);
 }

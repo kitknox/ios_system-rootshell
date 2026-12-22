@@ -479,6 +479,7 @@ zread(void *cookie, char *rbp, int num)
 	if (fread(header,
 	    sizeof(char), sizeof(header), fp) != sizeof(header) ||
 	    memcmp(header, magic_header, sizeof(magic_header)) != 0) {
+		state = S_EOF;	/* stdio can read again after an error */
 		errno = EFTYPE;
 		return (-1);
 	}
@@ -487,6 +488,7 @@ zread(void *cookie, char *rbp, int num)
 	maxbits &= BIT_MASK;
 	maxmaxcode = 1L << maxbits;
 	if (maxbits > BITS || maxbits < 12) {
+		state = S_EOF;	/* stdio can read again after an error */
 		errno = EFTYPE;
 		return (-1);
 	}
@@ -498,13 +500,8 @@ zread(void *cookie, char *rbp, int num)
 	}
 	free_ent = block_compress ? FIRST : 256;
 
-	finchar = oldcode = getcode(zs);
-	if (oldcode == -1)	/* EOF already? */
-		return (0);	/* Get out of here */
-
-	/* First code must be 8 bits = char. */
-	*bp++ = (u_char)finchar;
-	count--;
+	/* No previous code yet, so the first one must be a plain character. */
+	oldcode = -1;
 	stackp = de_stack;
 
 	while ((code = getcode(zs)) > -1) {
@@ -523,6 +520,7 @@ zread(void *cookie, char *rbp, int num)
 		if (code >= free_ent) {
 			if (code > free_ent || oldcode == -1) {
 				/* Bad stream. */
+				state = S_EOF;
 				errno = EINVAL;
 				return (-1);
 			}
@@ -622,8 +620,9 @@ getcode(struct s_zstate *zs)
 		bits -= 8;
 	}
 
-	/* High order bits. */
-	gcode |= (*bp & rmask[bits]) << r_off;
+	/* High order bits. The code can end at the last byte of the buffer. */
+	if (bits > 0)
+		gcode |= (*bp & rmask[bits]) << r_off;
 	roffset += n_bits;
 
 	return (gcode);

@@ -91,7 +91,7 @@ static struct option longopts[] = {
 	{ "no-ignore-file-name-case",	no_argument,		NULL,	OPT_NO_IGN_FN_CASE },
 	{ "normal",			no_argument,		NULL,	OPT_NORMAL },
 	{ "strip-trailing-cr",		no_argument,		NULL,	OPT_STRIPCR },
-	{ "tabsize",			optional_argument,	NULL,	OPT_TSIZE },
+	{ "tabsize",			required_argument,	NULL,	OPT_TSIZE },
 	{ "changed-group-format",	required_argument,	NULL,	OPT_CHANGED_GROUP_FORMAT},
 	{ NULL,				0,			0,	'\0'}
 };
@@ -483,18 +483,18 @@ usage(void)
 {
 	(void)fprintf(thread_stderr,
 	    "usage: diff [-abdilpTtw] [-c | -e | -f | -n | -q | -u] [--ignore-case]\n"
-	    "            [--no-ignore-case] [--normal] [--strip-trailing-cr] [--tabsize]\n"
+	    "            [--no-ignore-case] [--normal] [--strip-trailing-cr] [--tabsize n]\n"
 	    "            [-I pattern] [-L label] file1 file2\n"
 	    "       diff [-abdilpTtw] [-I pattern] [-L label] [--ignore-case]\n"
-	    "            [--no-ignore-case] [--normal] [--strip-trailing-cr] [--tabsize]\n"
+	    "            [--no-ignore-case] [--normal] [--strip-trailing-cr] [--tabsize n]\n"
 	    "            -C number file1 file2\n"
 	    "       diff [-abdiltw] [-I pattern] [--ignore-case] [--no-ignore-case]\n"
-	    "            [--normal] [--strip-trailing-cr] [--tabsize] -D string file1 file2\n"
+	    "            [--normal] [--strip-trailing-cr] [--tabsize n] -D string file1 file2\n"
 	    "       diff [-abdilpTtw] [-I pattern] [-L label] [--ignore-case]\n"
-	    "            [--no-ignore-case] [--normal] [--tabsize] [--strip-trailing-cr]\n"
+	    "            [--no-ignore-case] [--normal] [--tabsize n] [--strip-trailing-cr]\n"
 	    "            -U number file1 file2\n"
 	    "       diff [-abdilNPprsTtw] [-c | -e | -f | -n | -q | -u] [--ignore-case]\n"
-	    "            [--no-ignore-case] [--normal] [--tabsize] [-I pattern] [-L label]\n"
+	    "            [--no-ignore-case] [--normal] [--tabsize n] [-I pattern] [-L label]\n"
 	    "            [-S name] [-X file] [-x pattern] dir1 dir2\n");
 
 	exit(2);

@@ -44,7 +44,6 @@ static const char sccsid[] = "@(#)misc.c	8.1 (Berkeley) 6/6/93";
 
 #include <sys/types.h>
 #include <sys/stat.h>
-#include <sys/mman.h>
 
 #include <err.h>
 #include <errno.h>
@@ -97,13 +96,16 @@ mapprint(struct mapinfo *mip, off_t startoff, off_t len)
 /*
  * Move the map window so that it contains the byte at absolute file
  * offset `offset'. The start of the map window will be TAILMAPLEN
- * aligned.
+ * aligned. The window is read, not mapped: another process truncating a
+ * mapped file would turn the next access into SIGBUS.
  */
 int
 maparound(struct mapinfo *mip, off_t offset)
 {
+	size_t len;
+	ssize_t n;
 
-	if (mip->start != NULL && munmap(mip->start, mip->maplen) != 0)
+	if (mip->start == NULL && (mip->start = malloc(TAILMAPLEN)) == NULL)
 		return (1);
 
 	mip->mapoff = offset & ~((off_t)TAILMAPLEN - 1);
@@ -112,9 +114,22 @@ maparound(struct mapinfo *mip, off_t offset)
 		mip->maplen = mip->maxoff - mip->mapoff;
 	if (mip->maplen <= 0)
 		abort();
-	if ((mip->start = mmap(NULL, mip->maplen, PROT_READ, MAP_SHARED,
-	     mip->fd, mip->mapoff)) == MAP_FAILED)
+	for (len = 0; len < mip->maplen; len += n) {
+		n = pread(mip->fd, mip->start + len, mip->maplen - len,
+		    mip->mapoff + len);
+		if (n < 0 && errno == EINTR)
+			n = 0;
+		else if (n < 0)
+			return (1);
+		else if (n == 0)
+			break;
+	}
+	mip->maplen = len;
+	if (offset >= mip->mapoff + (off_t)len) {
+		/* The file shrank below the requested offset. */
+		errno = EIO;
 		return (1);
+	}
 
 	return (0);
 }

@@ -34,31 +34,27 @@
 /* This file is #included by gzip.c */
 
 static off_t
-unbzip2(int in, int out, char *pre, size_t prelen, off_t *bytes_in)
+unbzip2_stream(bz_stream *bzs, int in, int out, char *pre, size_t prelen,
+    off_t *bytes_in)
 {
 	int		ret, end_of_file, cold = 0;
 	off_t		bytes_out = 0;
-	bz_stream	bzs;
 	static __thread char inbuf[BUFLEN], outbuf[BUFLEN];
 
-	bzs.bzalloc = NULL;
-	bzs.bzfree = NULL;
-	bzs.opaque = NULL;
-
 	end_of_file = 0;
-	ret = BZ2_bzDecompressInit(&bzs, 0, 0);
+	ret = BZ2_bzDecompressInit(bzs, 0, 0);
 	if (ret != BZ_OK)
 	        maybe_errx("bzip2 init");
 
 	/* Prepend. */
-	bzs.avail_in = prelen;
-	bzs.next_in = pre;
+	bzs->avail_in = prelen;
+	bzs->next_in = pre;
 
 	if (bytes_in)
 		*bytes_in = prelen;
 
 	while (ret == BZ_OK) {
-	        if (bzs.avail_in == 0 && !end_of_file) {
+	        if (bzs->avail_in == 0 && !end_of_file) {
 			ssize_t	n;
 
 	                n = read(in, inbuf, BUFLEN);
@@ -66,15 +62,15 @@ unbzip2(int in, int out, char *pre, size_t prelen, off_t *bytes_in)
 	                        maybe_err("read");
 	                if (n == 0)
 	                        end_of_file = 1;
-	                bzs.next_in = inbuf;
-	                bzs.avail_in = n;
+	                bzs->next_in = inbuf;
+	                bzs->avail_in = n;
 			if (bytes_in)
 				*bytes_in += n;
 	        }
 
-	        bzs.next_out = outbuf;
-	        bzs.avail_out = BUFLEN;
-	        ret = BZ2_bzDecompress(&bzs);
+	        bzs->next_out = outbuf;
+	        bzs->avail_out = BUFLEN;
+	        ret = BZ2_bzDecompress(bzs);
 
 	        switch (ret) {
 	        case BZ_STREAM_END:
@@ -91,17 +87,17 @@ unbzip2(int in, int out, char *pre, size_t prelen, off_t *bytes_in)
 					maybe_errx("truncated file");
 			}
 			cold = 0;
-	                if (!tflag && bzs.avail_out != BUFLEN) {
+	                if (!tflag && bzs->avail_out != BUFLEN) {
 				ssize_t	n;
 
-	                        n = write(out, outbuf, BUFLEN - bzs.avail_out);
+	                        n = write(out, outbuf, BUFLEN - bzs->avail_out);
 	                        if (n < 0)
 	                                maybe_err("write");
 	                	bytes_out += n;
 	                }
 			if (ret == BZ_STREAM_END && !end_of_file) {
-				if (BZ2_bzDecompressEnd(&bzs) != BZ_OK ||
-				    BZ2_bzDecompressInit(&bzs, 0, 0) != BZ_OK)
+				if (BZ2_bzDecompressEnd(bzs) != BZ_OK ||
+				    BZ2_bzDecompressInit(bzs, 0, 0) != BZ_OK)
 					maybe_errx("bzip2 re-init");
 				cold = 1;
 				ret = BZ_OK;
@@ -126,9 +122,26 @@ unbzip2(int in, int out, char *pre, size_t prelen, off_t *bytes_in)
 	        }
 	}
 
-	if (ret != BZ_STREAM_END || BZ2_bzDecompressEnd(&bzs) != BZ_OK)
-	        return (-1);
+	return (ret == BZ_STREAM_END ? bytes_out : -1);
+}
 
+static void
+unbzip2_end(void *bzs)
+{
+
+	(void)BZ2_bzDecompressEnd(bzs);
+}
+
+static off_t
+unbzip2(int in, int out, char *pre, size_t prelen, off_t *bytes_in)
+{
+	bz_stream	bzs = { 0 };
+	off_t		bytes_out;
+
+	/* maybe_err() ends the thread, not the process. */
+	pthread_cleanup_push(unbzip2_end, &bzs);
+	bytes_out = unbzip2_stream(&bzs, in, out, pre, prelen, bytes_in);
+	pthread_cleanup_pop(1);
 	return (bytes_out);
 }
 

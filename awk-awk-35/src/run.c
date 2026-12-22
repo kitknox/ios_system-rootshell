@@ -30,6 +30,7 @@ THIS SOFTWARE.
 #include <wctype.h>
 #include <fcntl.h>
 #include <setjmp.h>
+#include <pthread.h>
 #include <limits.h>
 #include <math.h>
 #include <string.h>
@@ -57,6 +58,15 @@ void tempfree(Cell *p) {
 		tfree(p);
 }
 #endif
+
+static void release(Cell *p)	/* unpin and tempfree */
+{
+	bool dead = p->dead;
+
+	unpin(p);
+	if (!dead)
+		tempfree(p);
+}
 
 /* do we really need these? */
 /* #ifdef _NFILE */
@@ -173,18 +183,24 @@ int adjbuf(char **pbuf, int *psiz, int minlen, int quantum, char **pbptr,
 	return 1;
 }
 
-extern void clearsymboltables(void);
+static __thread char *stacklimit;	/* execute() must stay above this address */
+
 void run(Node *a)	/* execution of parse tree starts here */
 {
+	size_t stacksize = pthread_get_stacksize_np(pthread_self());
 
+	/* Keep an eighth in reserve for whatever a leaf node calls. */
+	stacklimit = (char *) pthread_get_stackaddr_np(pthread_self())
+		- stacksize + stacksize / 8;
 	stdinit();
 	execute(a);
+	closeinput();	/* "exit" leaves the current file open */
 	closeall(); // iOS: also frees frame and files. We can't free tmps.
 	// iOS additions: free everything.
     // freeTree(a, 1); // Does not work anymore with "new" awk.
     // Running hundreds of tests, awk accumulates memory loss.
     // running freeTree does not help (memory loss is the same), but causes a crash.
-    clearsymboltables(); // does not free much.
+    clearsymboltables();
     // Reset main variables at exit:
     curnode = NULL;
     winner = NULL;
@@ -265,6 +281,8 @@ Cell *execute(Node *u)	/* execute a node of the parse tree */
 
 	if (u == NULL)
 		return(True);
+	if ((char *) __builtin_frame_address(0) < stacklimit)
+		FATAL("function calls or expressions nested too deeply");
 	for (a = u; ; a = a->nnext) {
 		curnode = a;
 		if (isvalue(a)) {
@@ -316,6 +334,7 @@ Cell *program(Node **a, int n)	/* execute an awk program */
 			tempfree(x);
 		}
   ex:
+	freesnapshots();
 	if (setjmp(env) != 0)	/* handles exit within END */
 		goto ex1;
 	if (a[2]) {		/* END */
@@ -326,6 +345,7 @@ Cell *program(Node **a, int n)	/* execute an awk program */
 		tempfree(x);
 	}
   ex1:
+	freesnapshots();
 	return(True);
 }
 
@@ -373,7 +393,10 @@ Cell *call(Node **a, int n)	/* function call.  very kludgy and fragile */
 	for (i = 0, x = a[1]; x != NULL; i++, x = x->nnext) {	/* get call args */
 		DPRINTF("evaluate args[%d], frp=%d:\n", i, (int) (frp-frame));
 		y = execute(x);
-		oargs[i] = y;
+		/* A temporary is reused after tempfree(). Don't write back to it. */
+		oargs[i] = istemp(y) ? NULL : y;
+		if (oargs[i] != NULL)
+			pin(y);
 		DPRINTF("args[%d]: %s %f <%s>, t=%o\n",
 			i, NN(y->nval), y->fval, isarr(y) ? "(array)" : NN(y->sval), y->tval);
 		if (isfcn(y))
@@ -409,7 +432,7 @@ Cell *call(Node **a, int n)	/* function call.  very kludgy and fragile */
 		Cell *t = frp->args[i];
 		if (isarr(t)) {
 			if (t->csub == CCOPY) {
-				if (i >= ncall) {
+				if (i >= ncall || oargs[i] == NULL) {
 					/* T.misc unireghf dropped core */
 					if (insymtab(t, y)) {
 						freed = 1;
@@ -434,6 +457,9 @@ Cell *call(Node **a, int n)	/* function call.  very kludgy and fragile */
 			freed = 1;
 		}
 	}
+	for (i = 0; i < ncall; i++)
+		if (oargs[i] != NULL)
+			unpin(oargs[i]);
 	tempfree(fcn);
 	if (freed == 0) {
 		if (isexit(y) || isnext(y))
@@ -637,11 +663,7 @@ Cell *array(Node **a, int n)	/* a[0] is symtab, a[1] is list of subscripts */
 	buf = makearraystring(a[1], __func__);
 	if (!isarr(x)) {
 		DPRINTF("making %s into an array\n", NN(x->nval));
-		if (freeable(x))
-			xfree(x->sval);
-		x->tval &= ~(STR|NUM|DONTFREE);
-		x->tval |= ARR;
-		x->sval = (char *) makesymtab(NSYMTAB);
+		clearelems(x);
 	}
 	z = setsymtab(buf, "", 0.0, STR|NUM, (Array *) x->sval);
 	z->ctype = OCELL;
@@ -662,10 +684,7 @@ Cell *awkdelete(Node **a, int n)	/* a[0] is symtab, a[1] is list of subscripts *
 	if (!isarr(x))
 		return True;
 	if (a[1] == NULL) {	/* delete the elements, not the table */
-		freesymtab(x);
-		x->tval &= ~STR;
-		x->tval |= ARR;
-		x->sval = (char *) makesymtab(NSYMTAB);
+		clearelems(x);
 	} else {
 		char *buf = makearraystring(a[1], __func__);
 		freeelem(x, buf);
@@ -683,11 +702,7 @@ Cell *intest(Node **a, int n)	/* a[0] is index (list), a[1] is symtab */
 	ap = execute(a[1]);	/* array name */
 	if (!isarr(ap)) {
 		DPRINTF("making %s into an array\n", ap->nval);
-		if (freeable(ap))
-			xfree(ap->sval);
-		ap->tval &= ~(STR|NUM|DONTFREE);
-		ap->tval |= ARR;
-		ap->sval = (char *) makesymtab(NSYMTAB);
+		clearelems(ap);
 	}
 	buf = makearraystring(a[0], __func__);
 	k = lookup(buf, (Array *) ap->sval);
@@ -713,17 +728,19 @@ Cell *matchop(Node **a, int n)	/* ~ and match() */
 		mode = 1;
 	}
 	x = execute(a[1]);	/* a[1] = target text */
-	s = getsval(x);
-	if (a[0] == NULL)	/* a[1] == 0: already-compiled reg expr */
+	pin(x);
+	if (a[0] == NULL) {	/* a[1] == 0: already-compiled reg expr */
+		s = getsval(x);
 		i = (*mf)((fa *) a[2], s);
-	else {
-		y = execute(a[2]);	/* a[2] = regular expr */
+	} else {
+		y = execute(a[2]);	/* a[2] = regular expr; can change or delete x */
+		s = getsval(x);
 		t = getsval(y);
 		pfa = makedfa(t, mode);
 		i = (*mf)(pfa, s);
 		tempfree(y);
 	}
-	tempfree(x);
+	release(x);
 	if (n == MATCHFCN) {
 		int start = patbeg - s + 1;
 		if (patlen < 0)
@@ -780,6 +797,7 @@ Cell *relop(Node **a, int n)	/* a[0 < a[1], etc. */
 	Awkfloat j;
 
 	x = execute(a[0]);
+	pin(x);
 	y = execute(a[1]);
 	if (x->tval&NUM && y->tval&NUM) {
 		j = x->fval - y->fval;
@@ -787,7 +805,7 @@ Cell *relop(Node **a, int n)	/* a[0 < a[1], etc. */
 	} else {
 		i = strcoll(getsval(x), getsval(y));
 	}
-	tempfree(x);
+	release(x);
 	tempfree(y);
 	switch (n) {
 	case LT:	if (i<0) return(True);
@@ -868,14 +886,16 @@ Cell *substr(Node **a, int nnn)		/* substr(a[0], a[1], a[2]) */
 	Cell *x, *y, *z = NULL;
 
 	x = execute(a[0]);
+	pin(x);
 	y = execute(a[1]);
+	pin(y);
 	if (a[2] != NULL)
 		z = execute(a[2]);
 	s = getsval(x);
 	k = strlen(s) + 1;
 	if (k <= 1) {
-		tempfree(x);
-		tempfree(y);
+		release(x);
+		release(y);
 		if (a[2] != NULL) {
 			tempfree(z);
 		}
@@ -888,7 +908,7 @@ Cell *substr(Node **a, int nnn)		/* substr(a[0], a[1], a[2]) */
 		m = 1;
 	else if (m > k)
 		m = k;
-	tempfree(y);
+	release(y);
 	if (a[2] != NULL) {
 		n = (int) getfval(z);
 		tempfree(z);
@@ -904,7 +924,7 @@ Cell *substr(Node **a, int nnn)		/* substr(a[0], a[1], a[2]) */
 	s[n+m-1] = '\0';
 	setsval(y, s + m - 1);
 	s[n+m-1] = temp;
-	tempfree(x);
+	release(x);
 	return(y);
 }
 
@@ -915,8 +935,9 @@ Cell *sindex(Node **a, int nnn)		/* index(a[0], a[1]) */
 	Awkfloat v = 0.0;
 
 	x = execute(a[0]);
+	pin(x);
+	y = execute(a[1]);	/* can change or delete x */
 	s1 = getsval(x);
-	y = execute(a[1]);
 	s2 = getsval(y);
 
 	z = gettemp();
@@ -928,7 +949,7 @@ Cell *sindex(Node **a, int nnn)		/* index(a[0], a[1]) */
 			break;
 		}
 	}
-	tempfree(x);
+	release(x);
 	tempfree(y);
 	setfval(z, v);
 	return(z);
@@ -1106,16 +1127,18 @@ Cell *awksprintf(Node **a, int n)		/* sprintf(a[0]) */
 {
 	Cell *x;
 	Node *y;
-	char *buf;
+	char *buf, *fmt;
 	int bufsz=3*recsize;
 
 	if ((buf = malloc(bufsz)) == NULL)
 		FATAL("out of memory in awksprintf");
 	y = a[0]->nnext;
 	x = execute(a[0]);
-	if (format(&buf, &bufsz, getsval(x), y) == -1)
-		FATAL("sprintf string %.30s... too long.  can't happen.", buf);
+	fmt = tostring(getsval(x));	/* evaluating the arguments can change x */
 	tempfree(x);
+	if (format(&buf, &bufsz, fmt, y) == -1)
+		FATAL("sprintf string %.30s... too long.  can't happen.", buf);
+	free(fmt);
 	x = gettemp();
 	x->sval = buf;
 	x->tval = STR;
@@ -1128,7 +1151,7 @@ Cell *awkprintf(Node **a, int n)		/* printf */
 	FILE *fp;
 	Cell *x;
 	Node *y;
-	char *buf;
+	char *buf, *fmt;
 	int len;
 	int bufsz=3*recsize;
 
@@ -1136,9 +1159,11 @@ Cell *awkprintf(Node **a, int n)		/* printf */
 		FATAL("out of memory in awkprintf");
 	y = a[0]->nnext;
 	x = execute(a[0]);
-	if ((len = format(&buf, &bufsz, getsval(x), y)) == -1)
-		FATAL("printf string %.30s... too long.  can't happen.", buf);
+	fmt = tostring(getsval(x));	/* evaluating the arguments can change x */
 	tempfree(x);
+	if ((len = format(&buf, &bufsz, fmt, y)) == -1)
+		FATAL("printf string %.30s... too long.  can't happen.", buf);
+	free(fmt);
 	if (a[1] == NULL) {
 		/* fputs(buf, stdout); */
 		fwrite(buf, len, 1, thread_stdout);
@@ -1252,6 +1277,7 @@ Cell *assign(Node **a, int n)	/* a[0] = a[1], a[0] += a[1], etc. */
 	double v;
 
 	y = execute(a[1]);
+	pin(y);
 	x = execute(a[0]);
 	if (n == ASSIGN) {	/* ordinary assignment */
 		if (x == y && !(x->tval & (FLD|REC)) && x != nfloc)
@@ -1267,7 +1293,7 @@ Cell *assign(Node **a, int n)	/* a[0] = a[1], a[0] += a[1], etc. */
 			setfval(x, getfval(y));
 		else
 			funnyvar(y, "read value of");
-		tempfree(y);
+		release(y);
 		return(x);
 	}
 	xf = getfval(x);
@@ -1305,7 +1331,7 @@ Cell *assign(Node **a, int n)	/* a[0] = a[1], a[0] += a[1], etc. */
 		FATAL("illegal assignment operator %d", n);
 		break;
 	}
-	tempfree(y);
+	release(y);
 	setfval(x, xf);
 	return(x);
 }
@@ -1322,13 +1348,14 @@ Cell *cat(Node **a, int q)	/* a[0] cat a[1] */
 	adjbuf(&s, &ssz, n1, recsize, 0, "cat1");
 	memcpy(s, x->sval, n1);
 
+	pin(x);
 	y = execute(a[1]);
 	n2 = strlen(getsval(y));
 	adjbuf(&s, &ssz, n1 + n2 + 1, recsize, 0, "cat2");
 	memcpy(s + n1, y->sval, n2);
 	s[n1 + n2] = '\0';
 
-	tempfree(x);
+	release(x);
 	tempfree(y);
 
 	z = gettemp();
@@ -1403,11 +1430,8 @@ Cell *split(Node **a, int nnn)	/* split(a[0], a[1], a[2]); a[3] is type */
 		FATAL("illegal type of split");
 	sep = *fs;
 	ap = execute(a[1]);	/* array name */
-	freesymtab(ap);
+	clearelems(ap);
 	DPRINTF("split: s=|%s|, a=%s, sep=|%s|\n", s, NN(ap->nval), fs);
-	ap->tval &= ~STR;
-	ap->tval |= ARR;
-	ap->sval = (char *) makesymtab(NSYMTAB);
 
 	n = 0;
 	if (arg3type == REGEXPR && a[2] != NULL && strlen((char*)((fa*)a[2])->restr) == 0) {
@@ -1609,10 +1633,35 @@ Cell *forstat(Node **a, int n)	/* for (a[0]; a[1]; a[2]) a[3] */
 	}
 }
 
+/* Keys of the for (... in ...) loops now running, innermost first. */
+static __thread struct Snapshot {
+	struct Snapshot *next;
+	char **keys;
+	int nkeys;
+} *snapshots;
+
+static void freesnapshot(void)
+{
+	struct Snapshot *snap = snapshots;
+
+	snapshots = snap->next;
+	while (snap->nkeys > 0)
+		free(snap->keys[--snap->nkeys]);
+	free(snap->keys);
+	free(snap);
+}
+
+void freesnapshots(void)	/* "exit" and errors leave loops without returning */
+{
+	while (snapshots != NULL)
+		freesnapshot();
+}
+
 Cell *instat(Node **a, int n)	/* for (a[0] in a[1]) a[2] */
 {
-	Cell *x, *vp, *arrayp, *cp, *ncp;
+	Cell *x, *vp, *arrayp, *cp;
 	Array *tp;
+	struct Snapshot *snap;
 	int i;
 
 	vp = execute(a[0]);
@@ -1621,24 +1670,40 @@ Cell *instat(Node **a, int n)	/* for (a[0] in a[1]) a[2] */
 		return True;
 	}
 	tp = (Array *) arrayp->sval;
-	tempfree(arrayp);
-	for (i = 0; i < tp->size; i++) {	/* this routine knows too much */
-		for (cp = tp->tab[i]; cp != NULL; cp = ncp) {
-			setsval(vp, cp->nval);
-			ncp = cp->cnext;
-			x = execute(a[2]);
-			if (isbreak(x)) {
-				tempfree(vp);
-				return True;
-			}
-			if (isnext(x) || isexit(x) || isret(x)) {
-				tempfree(vp);
-				return(x);
-			}
-			tempfree(x);
-		}
+	if (tp->nelem == 0) {
+		tempfree(vp);
+		return True;
 	}
-	return True;
+	/* The body can delete elements or replace the table. Loop over a copy. */
+	if ((snap = calloc(1, sizeof(*snap))) == NULL)
+		FATAL("out of space in for (... in ...)");
+	snap->next = snapshots;
+	snapshots = snap;
+	if ((snap->keys = malloc(tp->nelem * sizeof(*snap->keys))) == NULL)
+		FATAL("out of space in for (... in ...)");
+	for (i = 0; i < tp->size; i++)
+		for (cp = tp->tab[i]; cp != NULL && snap->nkeys < tp->nelem; cp = cp->cnext)
+			snap->keys[snap->nkeys++] = tostring(cp->nval);
+	x = True;
+	for (i = 0; i < snap->nkeys; i++) {
+		/* Skip elements deleted since the loop began. */
+		if (!isarr(arrayp) || lookup(snap->keys[i], (Array *) arrayp->sval) == NULL)
+			continue;
+		setsval(vp, snap->keys[i]);
+		x = execute(a[2]);
+		if (isbreak(x)) {
+			x = True;
+			break;
+		}
+		if (isnext(x) || isexit(x) || isret(x))
+			break;
+		tempfree(x);
+		x = True;
+	}
+	freesnapshot();
+	tempfree(arrayp);
+	tempfree(vp);
+	return(x);
 }
 
 static char *nawk_convert(const char *s, int (*fun_c)(int),
@@ -1767,8 +1832,11 @@ Cell *bltin(Node **a, int n)	/* builtin functions. a[0] is type, a[1] is arg lis
 			WARNING("atan2 requires two arguments; returning 1.0");
 			u = 1.0;
 		} else {
+			pin(x);
 			y = execute(a[1]->nnext);
 			u = atan2(getfval(x), getfval(y));
+			release(x);
+			x = gettemp();	/* for the tempfree below */
 			tempfree(y);
 			nextarg = nextarg->nnext;
 		}
@@ -2078,23 +2146,28 @@ void backsub(char **pb_ptr, const char **sptr_ptr);
 Cell *sub(Node **a, int nnn)	/* substitute command */
 {
 	const char *sptr, *q;
-	Cell *x, *y, *result;
+	Cell *x, *y, *re = NULL, *result;
 	char *t, *buf, *pb;
-	fa *pfa;
+	fa *pfa = NULL;
 	int bufsz = recsize;
 
 	if ((buf = malloc(bufsz)) == NULL)
 		FATAL("out of memory in sub");
 	x = execute(a[3]);	/* target string */
-	t = getsval(x);
+	pin(x);
 	if (a[0] == NULL)	/* 0 => a[1] is already-compiled regexpr */
 		pfa = (fa *) a[1];	/* regular expression */
 	else {
-		y = execute(a[1]);
-		pfa = makedfa(getsval(y), 1);
-		tempfree(y);
+		re = execute(a[1]);
+		pin(re);
 	}
 	y = execute(a[2]);	/* replacement string */
+	/* Only now: the calls above can change x and evict compiled regexprs. */
+	if (re != NULL) {
+		pfa = makedfa(getsval(re), 1);
+		release(re);
+	}
+	t = getsval(x);
 	result = False;
 	if (pmatch(pfa, t)) {
 		sptr = t;
@@ -2129,7 +2202,7 @@ Cell *sub(Node **a, int nnn)	/* substitute command */
 		setsval(x, buf);	/* BUG: should be able to avoid copy */
 		result = True;
 	}
-	tempfree(x);
+	release(x);
 	tempfree(y);
 	free(buf);
 	return result;
@@ -2137,11 +2210,11 @@ Cell *sub(Node **a, int nnn)	/* substitute command */
 
 Cell *gsub(Node **a, int nnn)	/* global substitute */
 {
-	Cell *x, *y;
+	Cell *x, *y, *re = NULL;
 	char *rptr, *pb;
 	const char *q, *t, *sptr;
 	char *buf;
-	fa *pfa;
+	fa *pfa = NULL;
 	int mflag, tempstat, num;
 	int bufsz = recsize;
 
@@ -2150,15 +2223,20 @@ Cell *gsub(Node **a, int nnn)	/* global substitute */
 	mflag = 0;	/* if mflag == 0, can replace empty string */
 	num = 0;
 	x = execute(a[3]);	/* target string */
-	t = getsval(x);
+	pin(x);
 	if (a[0] == NULL)	/* 0 => a[1] is already-compiled regexpr */
 		pfa = (fa *) a[1];	/* regular expression */
 	else {
-		y = execute(a[1]);
-		pfa = makedfa(getsval(y), 1);
-		tempfree(y);
+		re = execute(a[1]);
+		pin(re);
 	}
 	y = execute(a[2]);	/* replacement string */
+	/* Only now: the calls above can change x and evict compiled regexprs. */
+	if (re != NULL) {
+		pfa = makedfa(getsval(re), 1);
+		release(re);
+	}
+	t = getsval(x);
 	if (pmatch(pfa, t)) {
 		tempstat = pfa->initstat;
 		pfa->initstat = 2;
@@ -2228,7 +2306,7 @@ Cell *gsub(Node **a, int nnn)	/* global substitute */
 		setsval(x, buf);	/* BUG: should be able to avoid copy + free */
 		pfa->initstat = tempstat;
 	}
-	tempfree(x);
+	release(x);
 	tempfree(y);
 	x = gettemp();
 	x->tval = NUM;

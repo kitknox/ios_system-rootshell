@@ -305,6 +305,100 @@ mbtowc_reverse(wchar_t *pwc, const char *s, size_t n)
 #define iswword(x)	(iswalnum((x)) || (x) == L'_')
 
 /*
+ * Length of the character at offset st. Invalid sequences count as one byte.
+ */
+static size_t
+char_len(struct str *l, size_t st, int nottext, wchar_t *wc)
+{
+	int n = -1;
+
+	if (!nottext)
+		n = mbtowc(wc, &l->dat[st], MIN(MB_CUR_MAX, l->len - st));
+	if (n <= 0) {
+		*wc = (unsigned char)l->dat[st];
+		n = 1;
+	}
+	return (n);
+}
+
+/*
+ * Finds the first match of pattern i in the line at or after st that also
+ * satisfies -x and -w.
+ */
+static bool
+match_pattern(unsigned int i, struct str *l, size_t st, int nottext,
+    regmatch_t *pmatch)
+{
+	wchar_t wbegin, wend;
+	int r;
+
+	for (;;) {
+		pmatch->rm_so = st;
+		pmatch->rm_eo = l->len;
+#ifdef __APPLE__
+		/* 10462853: Treat binary files as binary. */
+		if (nottext) {
+			setlocale(LC_ALL, "C");
+		}
+#endif /* __APPLE__ */
+#ifndef WITHOUT_FASTMATCH
+		if (fg_pattern[i].pattern)
+			r = fastexec(&fg_pattern[i], l->dat, 1, pmatch, eflags);
+		else
+#endif
+			r = regexec(&r_pattern[i], l->dat, 1, pmatch,
+			    eflags | (st > 0 ? REG_NOTBOL : 0));
+#ifdef __APPLE__
+		if (nottext) {
+			setlocale(LC_ALL, "");
+		}
+#endif /* __APPLE__ */
+		if (r != 0)
+			return (false);
+		/* Check for full match */
+		if (xflag && (pmatch->rm_so != 0 ||
+		    (size_t)pmatch->rm_eo != l->len))
+			return (false);
+		/* Check for whole word match */
+#ifndef WITHOUT_FASTMATCH
+		if (!wflag && !fg_pattern[i].word)
+#else
+		if (!wflag)
+#endif
+			return (true);
+
+		wbegin = wend = L' ';
+		if ((pmatch->rm_so == 0 ||
+#ifdef __APPLE__
+		    mbtowc_reverse(&wbegin, &l->dat[pmatch->rm_so],
+		    MIN(MB_CUR_MAX, (size_t)pmatch->rm_so)) != -1) &&
+#else
+		    sscanf(&l->dat[pmatch->rm_so - 1], "%lc", &wbegin) == 1) &&
+#endif
+		    ((size_t)pmatch->rm_eo == l->len ||
+#ifdef __APPLE__
+		    mbtowc(&wend, &l->dat[pmatch->rm_eo],
+		    MIN(MB_CUR_MAX, l->len - (size_t)pmatch->rm_eo)) != -1) &&
+#else
+		    sscanf(&l->dat[pmatch->rm_eo], "%lc", &wend) == 1) &&
+#endif
+		    !iswword(wbegin) && !iswword(wend))
+			return (true);
+
+		/*
+		 * 10593340: If -w didn't match, keep going. A match can start
+		 * inside the rejected one, but only after a non-word character.
+		 */
+		st = pmatch->rm_so;
+		do {
+			if (st >= l->len)
+				return (false);
+			st += char_len(l, st, nottext, &wbegin);
+		} while (iswword(wbegin));
+	}
+}
+
+/*
  * Processes a line comparing it with the specified patterns.  Each pattern
  * is looped to be compared along with the full string, saving each and every
  * match, which is necessary to colorize the output and to count the
@@ -320,10 +414,19 @@ procline(struct str *l, int nottext)
 #else
 	regmatch_t matches[MAX_LINE_MATCHES];
 #endif
-	regmatch_t pmatch;
+	regmatch_t best;
+	regmatch_t *next;	/* first match of each pattern at or after st */
+	wchar_t wc;
 	size_t st = 0;
 	unsigned int i;
-	int c = 0, m = 0, r = 0;
+	int c = 0, m = 0;
+	bool matched, record;
+
+	/* Every match is needed to print or colorize it, otherwise just one. */
+	record = (color != NULL || oflag) && !vflag && !qflag && !lflag;
+	next = grep_malloc((patterns + 1) * sizeof(regmatch_t));
+	for (i = 0; i < patterns; i++)
+		next[i].rm_so = -1;	/* not searched yet */
 
 #ifdef __APPLE__
 	nmatches = MIN_LINE_MATCHES;
@@ -332,118 +435,64 @@ procline(struct str *l, int nottext)
 
 	/* Loop to process the whole line */
 	do {
+		/*
+		 * Find the leftmost, longest match of any pattern at or after
+		 * st, so that recorded matches are ordered and never overlap.
+		 */
+		matched = false;
 #ifdef WITHOUT_FASTMATCH
 		if (matchall) {
-			c = !vflag;
-			break;
+			/* An empty pattern selects the line but prints nothing. */
+			c = 1;
+			if (!record)
+				break;
 		}
 #endif
-
-		pmatch.rm_so = st;
-		pmatch.rm_eo = l->len;
-
-		/* Loop to compare with all the patterns */
 		for (i = 0; i < patterns; i++) {
-#ifdef __APPLE__
-			/* 10462853: Treat binary files as binary. */
-			if (nottext) {
-				setlocale(LC_ALL, "C");
-			}
-#endif /* __APPLE__ */
-#ifndef WITHOUT_FASTMATCH
-			if (fg_pattern[i].pattern)
-				r = fastexec(&fg_pattern[i],
-				    l->dat, 1, &pmatch, eflags);
-			else
-#endif
-				r = regexec(&r_pattern[i], l->dat, 1,
-				    &pmatch, eflags);
-#ifdef __APPLE__
-			if (nottext) {
-				setlocale(LC_ALL, "");
-			}
-#endif /* __APPLE__ */
-			r = (r == 0) ? 0 : REG_NOMATCH;
-			st = (cflags & REG_NOSUB)
-				? (size_t)l->len
-				: (size_t)pmatch.rm_eo;
-			if (r == REG_NOMATCH)
+			if (next[i].rm_so < (regoff_t)st &&
+			    !match_pattern(i, l, st, nottext, &next[i]))
+				next[i].rm_so = next[i].rm_eo = l->len + 1;
+			if (next[i].rm_so > (regoff_t)l->len)
 				continue;
-			/* Check for full match */
-			if (r == 0 && xflag)
-				if (pmatch.rm_so != 0 ||
-				    (size_t)pmatch.rm_eo != l->len)
-					r = REG_NOMATCH;
-			/* Check for whole word match */
-#ifndef WITHOUT_FASTMATCH
-			if (r == 0 && (wflag || fg_pattern[i].word)) {
-#else
-			if (r == 0 && (wflag)) {
-#endif
-				wchar_t wbegin, wend;
-
-				wbegin = wend = L' ';
-				if (pmatch.rm_so != 0 &&
-#ifdef __APPLE__
-				    mbtowc_reverse(&wbegin, &l->dat[pmatch.rm_so], MAX(MB_CUR_MAX, pmatch.rm_so)) == -1)
-#else
-				    sscanf(&l->dat[pmatch.rm_so - 1],
-				    "%lc", &wbegin) != 1)
-#endif
-					r = REG_NOMATCH;
-				else if ((size_t)pmatch.rm_eo !=
-				    l->len &&
-#ifdef __APPLE__
-				    mbtowc(&wend, &l->dat[pmatch.rm_eo], MAX(MB_CUR_MAX, l->len - (size_t)pmatch.rm_eo)) == -1)
-#else
-				    sscanf(&l->dat[pmatch.rm_eo],
-				    "%lc", &wend) != 1)
-#endif
-					r = REG_NOMATCH;
-				else if (iswword(wbegin) ||
-				    iswword(wend))
-					r = REG_NOMATCH;
-			}
-			if (r == 0) {
-				if (m == 0)
-					c++;
-#ifdef __APPLE__
-				if (m < MAX_LINE_MATCHES) {
-					if (m >= nmatches) {
-						nmatches += MIN_LINE_MATCHES;
-						matches = grep_realloc(matches, nmatches * sizeof(regmatch_t));
-					}
-					matches[m++] = pmatch;
-				}
-#else
-				if (m < MAX_LINE_MATCHES)
-					matches[m++] = pmatch;
-#endif
-				/* matches - skip further patterns */
-				if ((color == NULL && !oflag) ||
-				    qflag || lflag)
-					break;
-			}
+			if (!matched || next[i].rm_so < best.rm_so ||
+			    (next[i].rm_so == best.rm_so &&
+			    next[i].rm_eo > best.rm_eo))
+				best = next[i];
+			matched = true;
+			/* matches - skip further patterns */
+			if (!record)
+				break;
 		}
 
-		if (vflag) {
-			c = !c;
+		if (matched)
+			c = 1;
+		if (!matched || !record)
 			break;
+
+		if (best.rm_so == best.rm_eo) {
+			/* Nothing to print. Look again from the next character. */
+			st = best.rm_so;
+			if (st < l->len)
+				st += char_len(l, st, nottext, &wc);
+			continue;
 		}
-
-		/* One pass if we are not recording matches */
 #ifdef __APPLE__
-		/* 10593340: If -w didn't match, keep going. */
-		if (!(wflag && r == REG_NOMATCH) && ((color == NULL && !oflag) || qflag || lflag))
+		if (m < MAX_LINE_MATCHES) {
+			if (m >= nmatches) {
+				nmatches += MIN_LINE_MATCHES;
+				matches = grep_realloc(matches, nmatches * sizeof(regmatch_t));
+			}
+			matches[m++] = best;
+		}
 #else
-		if ((color == NULL && !oflag) || qflag || lflag)
+		if (m < MAX_LINE_MATCHES)
+			matches[m++] = best;
 #endif
-			break;
-
-		if (st == (size_t)pmatch.rm_so)
-			break; 	/* No matches */
+		st = best.rm_eo;
 	} while (st < l->len);
-
+	free(next);
+	if (vflag)
+		c = !c;
 
 	/* Count the matches if we have a match limit */
 	if (mflag)
@@ -466,7 +515,9 @@ procline(struct str *l, int nottext)
 			if (Bflag > 0)
 				printqueue();
 			skipped = 0;
-			printline(l, ':', matches, m);
+			/* -o prints nothing for a line with only empty matches. */
+			if (!oflag || vflag || m > 0)
+				printline(l, ':', matches, m);
 		} else {
 			printline(l, '-', matches, m);
 			tail--;
